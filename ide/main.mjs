@@ -21,7 +21,8 @@ const client=new IdeClient({profile,debugPort:()=>debugPort});
 const ownership=new SidecarOwner(data);
 const sharedLedger=new UsageLedger(join(data,'usage-v1'),{source:'ide-local'});
 const store=new MetricsStore(client,{history:new SessionHistory(join(data,'history-v1')),transcripts:new TranscriptReader({root:transcriptBrainRoot('ide')}),owns:()=>ownership.owns()});
-const usage=new LocalUsage(store,sharedLedger,{host:'ide',owns:()=>ownership.owns(),pricing:true});
+const LIVE_ATTRIBUTION_GRACE_MS=15*60*1000;
+const usage=new LocalUsage(store,sharedLedger,{host:'ide',owns:()=>ownership.owns(),pricing:true,liveAttributionGraceMs:LIVE_ATTRIBUTION_GRACE_MS});
 store.onTrajectory=async(scope,id,raw,options={})=>{
   const {isCurrent=()=>true}=options;
   if(isCurrent()!==true)return;
@@ -67,7 +68,7 @@ const resolveIdeContext=targetContext=>{
   catch{return localContext;}
   // Remote IDE contexts stay isolated from local disk transcripts and archives.
   const remoteStore=new MetricsStore(remoteClient,{history:new SessionHistory(join(data,'history-v1')),transcripts:null,owns:()=>ownership.owns()});
-  const remoteUsage=new LocalUsage(remoteStore,sharedLedger,{host:null,discoverLocal:async()=>({conversations:[],errors:0}),owns:()=>ownership.owns(),disposeLedger:false,pricing:usage.pricing});
+  const remoteUsage=new LocalUsage(remoteStore,sharedLedger,{host:null,discoverLocal:async()=>({conversations:[],errors:0}),owns:()=>ownership.owns(),disposeLedger:false,pricing:usage.pricing,liveAttributionGraceMs:LIVE_ATTRIBUTION_GRACE_MS});
   remoteStore.onTrajectory=async(scope,id,raw,options={})=>{
     const {isCurrent=()=>true}=options;
     if(isCurrent()!==true)return;
@@ -98,14 +99,18 @@ const snapshot=async(input,targetContext=null)=>{
   const hostTheme=await readHostTheme(),liveTheme=ui.rendererTheme;
   const theme=(liveTheme?.fontFamily||liveTheme?.monoFontFamily)?{...liveTheme,...hostTheme}:hostTheme;
   if(input?.usageOnly===true){
+    const discoverAndRefresh=async()=>{
+      const server=await activeClient.discover();
+      if(server.pid!==activeStore.serverPid){activeStore.epoch++;activeStore.background?.reset();activeStore.delegated.reset();activeStore.transcripts?.reset();activeStore.identity=null;activeStore.identityAt=0;activeStore.quota=null;activeStore.quotaAt=0;activeStore.sessions.clear();activeStore.clearUsagePersistenceErrors();activeStore.serverPid=server.pid;}
+      await activeStore.refreshQuota(false);
+    };
     if(!activeStore.serverPid&&!activeStore.identity){
-      try{
-        const server=await activeClient.discover();
-        if(server.pid!==activeStore.serverPid){activeStore.epoch++;activeStore.background?.reset();activeStore.delegated.reset();activeStore.transcripts?.reset();activeStore.identity=null;activeStore.quota=null;activeStore.quotaAt=0;activeStore.sessions.clear();activeStore.clearUsagePersistenceErrors();activeStore.serverPid=server.pid;}
-        await activeStore.refreshQuota(false);
-      }catch{}
+      try{await discoverAndRefresh();}catch{}
+    }else if(typeof activeStore.refreshIdentity==='function'){
+      try{if(await activeStore.refreshIdentity({force:true}))await activeStore.refreshQuota(false);}
+      catch{try{await discoverAndRefresh();}catch{}}
     }
-    const requestedScope=(input.usageScope==='local'||input.usageScope==='account')?input.usageScope:(prefs?.usageScope||'local');
+    const requestedScope=(input.usageScope==='local'||input.usageScope==='account')?input.usageScope:(prefs?.usageScope||'account');
     return {connection:activeStore.quota?'live':'stale',speed:null,groups:activeStore.quota||[],usage:await activeUsage.snapshot({sync:false,scope:requestedScope,groups:activeStore.quota}),enabled:true,preferences:prefs,theme};
   }
   let value;
@@ -113,13 +118,13 @@ const snapshot=async(input,targetContext=null)=>{
   else{
     try{
       const server=await activeClient.discover();
-      if(server.pid!==activeStore.serverPid){activeStore.epoch++;activeStore.background?.reset();activeStore.delegated.reset();activeStore.transcripts?.reset();activeStore.identity=null;activeStore.quota=null;activeStore.quotaAt=0;activeStore.sessions.clear();activeStore.clearUsagePersistenceErrors();activeStore.serverPid=server.pid;}
+      if(server.pid!==activeStore.serverPid){activeStore.epoch++;activeStore.background?.reset();activeStore.delegated.reset();activeStore.transcripts?.reset();activeStore.identity=null;activeStore.identityAt=0;activeStore.quota=null;activeStore.quotaAt=0;activeStore.sessions.clear();activeStore.clearUsagePersistenceErrors();activeStore.serverPid=server.pid;}
       await activeStore.refreshQuota(input.force);
       value={connection:'live',speed:null,groups:activeStore.quota||[],quotaUpdatedAt:new Date(activeStore.quotaAt).toISOString()};
     }catch{value={connection:'offline',speed:null,groups:[],error:ctx.remote?'IDE remote API unavailable':'IDE local API unavailable'};}
   }
   if(input.usageSync===true)void activeUsage.sync(true);
-  return {...value,usage:await activeUsage.snapshot({sync:input.usageSync===true,scope:prefs?.usageScope||'local',groups:value.groups,maxWaitMs:input.usageSync===true?0:350}).catch(()=>null),enabled:true,preferences:prefs,theme};
+  return {...value,usage:await activeUsage.snapshot({sync:input.usageSync===true,scope:prefs?.usageScope||'account',groups:value.groups,maxWaitMs:input.usageSync===true?0:350}).catch(()=>null),enabled:true,preferences:prefs,theme};
 };
 const ui=new RuntimeUi({profile,source,sourceForTarget:target=>target.ideWebview?webviewSource:source,owner,owns:()=>ownership.isOwner(),preferences,snapshot,dataDir:data,targetOrigin:target=>target.ideWebview?new URL(target.url).origin:'vscode-file://vscode-app',
   onTargets:targets=>pruneRemoteContexts(targets),

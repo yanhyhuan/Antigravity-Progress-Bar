@@ -267,14 +267,14 @@ module.exports = function createDashboardI18n(initialLanguage) {
   const USAGE_SCOPES=['local','account'];
   const STRIP_MODES=['full','minimal'];
   function normalizeSpeedStyle(value){return SPEED_STYLES.includes(value)?value:'minimal';}
-  function normalizeUsageScope(value){return USAGE_SCOPES.includes(value)?value:'local';}
+  function normalizeUsageScope(value){return USAGE_SCOPES.includes(value)?value:'account';}
   function normalizeStripMode(value){return STRIP_MODES.includes(value)?value:'full';}
   function connectSpeedStyle(options){
     const ctrl=connectChoicePreference({key:'speedStyle',allowed:SPEED_STYLES,fallback:'minimal',...options});
     return {sync:ctrl.sync,choose:ctrl.choose,get style(){return ctrl.value;},get error(){return ctrl.error;},dispose:ctrl.dispose};
   }
   function connectUsageScope(options){
-    const ctrl=connectChoicePreference({key:'usageScope',allowed:USAGE_SCOPES,fallback:'local',...options});
+    const ctrl=connectChoicePreference({key:'usageScope',allowed:USAGE_SCOPES,fallback:'account',...options});
     return {sync:ctrl.sync,choose:ctrl.choose,get scope(){return ctrl.value;},get error(){return ctrl.error;},dispose:ctrl.dispose};
   }
   function connectStripMode(options){

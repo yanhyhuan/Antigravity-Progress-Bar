@@ -466,6 +466,98 @@ test('active backfill throttles repeated JSON summary scans and refreshes immedi
  const after=await tracker.snapshot({sync:false});
  assert.equal(after.summaryStale,undefined);
  assert.equal(after.syncing,false);
- assert.equal(after.totalTokens,1800);
+ assert.equal(after.totalTokens,1200,'backfilled unowned history does not pollute current account');
+ assert.equal(after.unattributedRequests,1);
+ const afterLocal=await tracker.snapshot({sync:false,scope:'local'});
+ assert.equal(afterLocal.totalTokens,1800,'all-local includes account + backfilled unowned history');
  assert.ok(reads>0);
+});
+
+test('DesktopUsage.ingestDisk isolates foreign-owned rows, avoids empty files, and routes historical rows to LOCAL_SCOPE',async t=>{
+ const {root,ledger}=await fixture(t);
+ const acctA=scope,acctB='b'.repeat(64),localScope=hash('ag-pulse:local-unauthenticated');
+ const cidShared='77777777-7777-7777-7777-777777777777',cidHist='88888888-8888-8888-8888-888888888888';
+ const now=Date.parse('2026-11-28T12:00:00Z');
+ const timedRow=(key,at,output=100)=>({id:hash(key),at,model:'Gemini 4 Neon (High)',uncached:100,cacheRead:400,cacheWrite:0,output,partial:false,timeBasis:'request-start'});
+ const settleSummary=async(target)=>{
+  for(let i=0;i<100;i++){
+   const res=await ledger.summary(target,now);
+   if(!ledger.diskSummaryPending)return res;
+   await ledger.diskSummaryPending;
+  }
+  throw Error('Summary did not settle');
+ };
+
+ const store={identity:acctA,epoch:1,client:{}};
+ const tracker=new DesktopUsage(store,ledger,{now:()=>now,liveAttributionGraceMs:15*60*1000});
+ t.after(()=>tracker.dispose());
+
+ // Account A ingests a large conversation with rows a-1 and a-2.
+ const jobA=join(root,'job-a.sqlite');
+ job(jobA,[timedRow('a-1',now-60000),timedRow('a-2',now-30000)]);
+ await tracker.ingestDisk(acctA,cidShared,jobA);
+ assert.equal((await settleSummary(acctA)).requests,2);
+
+ // Account B views Account A's large conversation -> must NOT steal a-1/a-2 or publish an empty SQLite file.
+ store.identity=acctB;store.epoch++;
+ await tracker.ingestDisk(acctB,cidShared,jobA);
+ await assert.rejects(stat(ledger.file(acctB,cidShared).replace(/\.json$/,'.sqlite')),e=>e.code==='ENOENT');
+ assert.equal((await settleSummary(acctB)).requests,0);
+
+ // Account B adds a brand-new turn b-3 to that same large conversation -> only b-3 lands in Account B.
+ const jobAB=join(root,'job-ab.sqlite');
+ job(jobAB,[timedRow('a-1',now-60000),timedRow('a-2',now-30000),timedRow('b-3',now-5000)]);
+ await tracker.ingestDisk(acctB,cidShared,jobAB);
+ assert.equal((await settleSummary(acctB)).requests,1);
+ assert.equal((await settleSummary(acctA)).requests,2);
+
+ // Account B opens an unowned large historical conversation with old (3h ago) + fresh (5s ago) rows.
+ // Old rows route to LOCAL_SCOPE; fresh row routes to Account B.
+ const jobHist=join(root,'job-hist.sqlite');
+ job(jobHist,[timedRow('hist-old-1',now-3*3600*1000),timedRow('b-new-1',now-5000)]);
+ await tracker.ingestDisk(acctB,cidHist,jobHist);
+ assert.equal((await settleSummary(acctB)).requests,2,'Account B has b-3 + b-new-1 only');
+ assert.equal((await settleSummary(localScope)).requests,1,'hist-old-1 routed to LOCAL_SCOPE');
+ assert.equal((await settleSummary('all')).requests,5,'all-local has a-1, a-2, b-3, b-new-1, hist-old-1');
+
+ // Account A later opens cidHist via ingestDisk -> must NOT steal hist-old-1 from LOCAL_SCOPE or b-new-1 from B.
+ store.identity=acctA;store.epoch++;
+ await tracker.ingestDisk(acctA,cidHist,jobHist);
+ assert.equal((await settleSummary(acctA)).requests,2,'Account A still has only a-1 and a-2');
+
+ // Existing partial LOCAL_SCOPE historical row gains final output tokens in jobDb -> Pass 2 must update LOCAL_SCOPE without stealing into Account A.
+ const cidPartial='99999999-9999-9999-9999-999999999999';
+ const partialRow={id:hash('hist-partial-disk'),at:now-4*3600*1000,model:'Gemini 4 Neon (High)',uncached:100,cacheRead:400,cacheWrite:0,output:null,partial:true,timeBasis:'request-start'};
+ await ledger.ingestRows(localScope,cidPartial,[partialRow]);
+ const jobUpdated=join(root,'job-partial-updated.sqlite');
+ job(jobUpdated,[{...partialRow,output:500,partial:false}]);
+ await tracker.ingestDisk(acctA,cidPartial,jobUpdated);
+ assert.equal((await settleSummary(acctA)).requests,2,'Account A must not claim existing LOCAL_SCOPE row');
+ assert.equal((await settleSummary(localScope)).totalTokens,600+1000,'LOCAL_SCOPE row must receive updated output tokens');
+});
+
+test('concurrent DesktopUsage.ingestDisk and main-thread ownership/summary checks do not collide on SQLite index',async t=>{
+ const {root,ledger}=await fixture(t);
+ const acctA=scope,acctB='b'.repeat(64);
+ const now=Date.parse('2026-11-28T12:00:00Z');
+ const timedRow=(k,at)=>({id:hash(k),at,model:'Gemini 4 Neon (High)',uncached:10,cacheRead:20,cacheWrite:0,output:10,partial:false,timeBasis:'request-start'});
+ const bulkJob=join(root,'bulk-a.sqlite'),smallJob=join(root,'small-b.sqlite');
+ job(bulkJob,Array.from({length:4000},(_,i)=>timedRow('bulk-a-'+i,now-60000)));
+ job(smallJob,Array.from({length:100},(_,i)=>timedRow('small-b-'+i,now-5000)));
+ await ledger.ingestDisk(acctA,'11111111-1111-1111-1111-111111111111',bulkJob);
+
+ const store={identity:acctB,epoch:1,client:{}};
+ const tracker=new DesktopUsage(store,ledger,{now:()=>now,liveAttributionGraceMs:15*60*1000});
+ t.after(()=>tracker.dispose());
+
+ const diskPromise=tracker.ingestDisk(acctB,'22222222-2222-2222-2222-222222222222',smallJob);
+ const probes=Array.from({length:8},(_,i)=>(async()=>{
+  await wait(i*10);
+  const part=await ledger.partitionRowsForScope(acctB,[timedRow('probe-'+i,now)]);
+  assert.equal(part.accountRows.length,1);
+ })());
+ await Promise.all([diskPromise,...probes]);
+ let sumB;
+ for(let i=0;i<100;i++){sumB=await ledger.summary(acctB,now);if(!ledger.diskSummaryPending)break;await ledger.diskSummaryPending;}
+ assert.equal(sumB.requests,100);
 });

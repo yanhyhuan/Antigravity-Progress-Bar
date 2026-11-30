@@ -10,7 +10,7 @@ import {discoverLocalConversations,conversationId} from './local-conversations.m
 import {setImmediate as yieldToLiveRequests} from 'node:timers/promises';
 import {delegatedIds} from './delegation.mjs';
 import {collectionFailure} from './collection-state.mjs';
-import {syncAndSummarizeIndex,findForeignRequestIds,hourKey,HOUR_DAYS,HOURS_BUDGET} from './usage-index.mjs';
+import {syncAndSummarizeIndex,classifyRequestOwnership,hourKey,HOUR_DAYS,HOURS_BUDGET} from './usage-index.mjs';
 import {QuotaEstimator} from './quota-estimator.mjs';
 import {PricingService} from './pricing.mjs';
 export {hourKey,HOUR_DAYS,HOURS_BUDGET};
@@ -153,7 +153,7 @@ const validRow=r=>r&&HASH.test(r.id)&&typeof r.model==='string'&&r.model.length<
   (r.at===null||Number.isSafeInteger(r.at)&&r.at>=0)&&keys.every(k=>r[k]===null||Number.isSafeInteger(r[k])&&r[k]>=0);
 export class UsageLedger{
   constructor(directory=join(platformPaths().data,'usage-v1'),{timeZone='Asia/Shanghai',source='desktop-local'}={}){this.directory=directory;this.timeZone=timeZone;this.source=source;this.quotaEstimator=new QuotaEstimator(directory);}
-  _gate=Promise.resolve();_barrier=Promise.resolve();_writes=new Set();_files=new Map();usageWrites=new Map();revision=0;_cache=null;caches=new Map();diskSummaryPending=null;_diskSummaryRetry=null;diskSummaryRetries=new Map();jsonSummaryPending=new Map();_dirtySources=new Set();_indexQueue=Promise.resolve();
+  _gate=Promise.resolve();_barrier=Promise.resolve();_writes=new Set();_files=new Map();usageWrites=new Map();revision=0;_cache=null;caches=new Map();diskSummaryPending=null;diskIndexPending=null;_diskSummaryRetry=null;diskSummaryRetries=new Map();jsonSummaryPending=new Map();_dirtySources=new Set();_indexQueue=Promise.resolve();
   markSourceDirty(scope,filePath){if(scope&&filePath)this._dirtySources.add(`${scope}/${basename(filePath)}`);}
   get cache(){return this._cache;}
   set cache(value){this._cache=value;if(!value)this.caches.clear();else if(value.key)this.caches.set(value.key,value);}
@@ -246,7 +246,26 @@ export class UsageLedger{
     }).catch(error=>{if(isCurrent()===true)throw error;}).finally(()=>this.endUsageWrite(scope));
   }
   async diskExists(scope,id){try{return (await stat(this.file(scope,id).replace(/\.json$/,'.sqlite'))).isFile();}catch(e){if(e.code==='ENOENT')return false;throw e;}}
-  diskJob(input,options={}){this.diskPending=(this.diskPending||0)+1;const pending=(this.diskQueue||Promise.resolve()).catch(()=>{}).then(()=>this.runDiskJob(input,options));this.diskQueue=pending;return pending.finally(()=>{this.diskPending--;});}
+  diskJob(input,options={}){
+    this.diskPending=(this.diskPending||0)+1;
+    const {usesIndex=false,...jobOptions}=options;
+    const execute=async()=>{
+      const payload=typeof input==='function'?input():input;
+      return this.runDiskJob(payload,jobOptions);
+    };
+    const pending=(this.diskQueue||Promise.resolve()).catch(()=>{}).then(()=>{
+      if(!usesIndex)return execute();
+      const next=this._indexQueue.catch(()=>{}).then(()=>{
+        const running=execute();
+        this.diskIndexPending=running;
+        return running.finally(()=>{if(this.diskIndexPending===running)this.diskIndexPending=null;});
+      });
+      this._indexQueue=next.catch(()=>{});
+      return next;
+    });
+    this.diskQueue=pending;
+    return pending.finally(()=>{this.diskPending--;});
+  }
   runDiskJob(input,{isCurrent=()=>true}={}){
     const cancel=new SharedArrayBuffer(4),flag=new Int32Array(cancel);
     return new Promise((resolve,reject)=>{
@@ -260,7 +279,7 @@ export class UsageLedger{
     });
   }
   ingestDisk(scope,id,jobDb,options={}){return this.ingestDiskRows(scope,id,{jobDb},options);}
-  async mergeDisk(scope,id,input,{isCurrent=()=>true}={}){
+  async mergeDisk(scope,id,input,{isCurrent=()=>true,filterForeign=false,liveFloor=null,historicalBefore=null}={}){
     const file=this.file(scope,id).replace(/\.json$/,'.sqlite');
       if(isCurrent()!==true)return;
       await mkdir(join(this.directory,scope),{recursive:true});
@@ -278,9 +297,23 @@ export class UsageLedger{
           if(isCurrent()!==true)return;return {changed:false,skipped:true};
         }
       }
-      const staging=file+'.'+randomUUID()+'.tmp';
+      const usesIndex=Boolean(filterForeign&&input.jobDb);
+      // Keep SQLite's temporary database and its rollback journal within the Windows path limit.
+      const staging=join(this.directory,scope,randomUUID()+'.tmp');
       try{
-        const result=await this.diskJob({action:'merge',scope,previous,staging,...input},{isCurrent});if(!result||isCurrent()!==true)return;
+        const makePayload=()=>({
+          action:'merge',scope,previous,staging,...input,
+          ...(usesIndex?{
+            filterForeign:true,
+            rootDirectory:this.directory,
+            localScope:LOCAL_SCOPE,
+            timeZone:this.timeZone,
+            dirtyFiles:this._dirtySources.size?[...this._dirtySources]:null,
+            liveFloor:Number.isFinite(liveFloor)?liveFloor:null,
+            historicalBefore:Number.isFinite(historicalBefore)?historicalBefore:null,
+          }:{}),
+        });
+        const result=await this.diskJob(usesIndex?makePayload:makePayload(),{isCurrent,usesIndex});if(!result||isCurrent()!==true)return;
         if(result.changed!==false){await rename(staging,file);this.markSourceDirty(scope,file);this.revision++;}
         this.diskSignatures??=new Map();this.diskSignatures.delete(file);
         if(signature){const info=await lstat(file);if(!info.isSymbolicLink()&&info.isFile())this.diskSignatures.set(file,{signature,size:info.size,mtimeMs:info.mtimeMs,ctimeMs:info.ctimeMs,ino:info.ino});}
@@ -319,7 +352,7 @@ export class UsageLedger{
     const staging=scope==='all'?join(this.directory,'.summary-all-'+randomUUID()+'.tmp'):join(this.directory,scope,'.summary-'+randomUUID()+'.tmp');
     const dirtyFiles=options.dirtyFiles?.length?options.dirtyFiles:null;
     const revisionRetryMs=Number.isFinite(options.revisionRetryMs)&&options.revisionRetryMs>=0?options.revisionRetryMs:30000;
-    this.diskSummaryPending=this.diskJob({action:'summary',scope,rootDirectory:this.directory,directory:scope==='all'?this.directory:join(this.directory,scope),buckets:options.buckets||null,quotaAccount:options.quotaAccount||null,quotaGroups:options.groupInfos||null,quotaWindowSpecs:options.specs||null,dirtyFiles,localScope:LOCAL_SCOPE,staging,now,timeZone:this.timeZone,source:this.source},{isCurrent}).then(raw=>{
+    this.diskSummaryPending=this.diskJob({action:'summary',scope,rootDirectory:this.directory,directory:scope==='all'?this.directory:join(this.directory,scope),buckets:options.buckets||null,quotaAccount:options.quotaAccount||null,quotaGroups:options.groupInfos||null,quotaWindowSpecs:options.specs||null,dirtyFiles,localScope:LOCAL_SCOPE,staging,now,timeZone:this.timeZone,source:this.source},{isCurrent,usesIndex:true}).then(raw=>{
       if(!raw||isCurrent()!==true)return null;this.diskSummaryError=false;
       if(dirtyFiles&&this.revision===scanRevision){for(const k of dirtyFiles)this._dirtySources.delete(k);}
       const {quotaWindowCounts,...value}=raw;
@@ -353,37 +386,73 @@ export class UsageLedger{
     }
     return count;
   }
-  async filterForeignOwnedRows(scope,rows,{isCurrent=()=>true}={}){
-    if(!scope||scope===LOCAL_SCOPE||!Array.isArray(rows)||!rows.length)return rows||[];
+  async partitionRowsForScope(scope,rows,{mode='live',liveFloor=null,isCurrent=()=>true}={}){
+    if(!scope||!Array.isArray(rows)||!rows.length)return {accountRows:[],localRows:[]};
     let names=[];
-    try{names=await readdir(this.directory);}catch(e){if(e.code==='ENOENT')return rows;throw e;}
-    if(isCurrent()!==true)return [];
-    if(!names.some(n=>HASH.test(n)&&n!==scope&&n!==LOCAL_SCOPE))return rows;
+    try{names=await readdir(this.directory);}catch(e){if(e.code!=='ENOENT')throw e;}
+    if(isCurrent()!==true)return {accountRows:[],localRows:[]};
+    const hasAnyBucket=names.some(n=>HASH.test(n));
+    const hasAnyAuth=names.some(n=>HASH.test(n)&&n!==LOCAL_SCOPE);
+    const hasOtherBucket=names.some(n=>HASH.test(n)&&n!==scope);
+    const includeLocal=mode==='live'&&scope!==LOCAL_SCOPE;
+    if(scope===LOCAL_SCOPE){
+      if(!hasAnyAuth)return {accountRows:[],localRows:rows};
+    }else if(mode==='backfill'){
+      if(!hasAnyAuth)return {accountRows:[],localRows:rows};
+    }else if(!hasOtherBucket&&!Number.isFinite(liveFloor)){
+      return {accountRows:rows,localRows:[]};
+    }
     if(this.diskSummaryPending){
       await this.diskSummaryPending.catch(()=>{});
-      if(isCurrent()!==true)return [];
+      if(isCurrent()!==true)return {accountRows:[],localRows:[]};
     }
-    const dirtySnapshot=this._dirtySources.size?new Set(this._dirtySources):null;
-    const run=()=>findForeignRequestIds({
-      directory:this.directory,
-      scope,
-      localScope:LOCAL_SCOPE,
-      requestIds:rows.map(r=>r.id),
-      timeZone:this.timeZone,
-      readRecord:file=>this.readSummaryRecord(file),
-      dirtyFiles:dirtySnapshot,
-      yieldEveryMs:8,
-      busyTimeoutMs:250,
-    });
-    const next=this._indexQueue.catch(()=>{}).then(run);
-    this._indexQueue=next.catch(()=>{});
-    const foreign=await next;
-    if(isCurrent()!==true)return [];
-    return foreign.size?rows.filter(r=>!foreign.has(r.id)):rows;
+    let ownership={ownAccount:new Set(),foreignAuth:new Set(),inLocal:new Set()};
+    if(includeLocal?hasAnyBucket:hasAnyAuth){
+      const dirtySnapshot=this._dirtySources.size?new Set(this._dirtySources):null;
+      const run=()=>classifyRequestOwnership({
+        directory:this.directory,
+        scope,
+        localScope:LOCAL_SCOPE,
+        includeLocal,
+        requestIds:rows.map(r=>r.id),
+        timeZone:this.timeZone,
+        readRecord:file=>this.readSummaryRecord(file),
+        dirtyFiles:dirtySnapshot,
+        yieldEveryMs:8,
+        busyTimeoutMs:250,
+      });
+      const next=this._indexQueue.catch(()=>{}).then(run);
+      this._indexQueue=next.catch(()=>{});
+      ownership=await next;
+      if(isCurrent()!==true)return {accountRows:[],localRows:[]};
+    }
+    const accountRows=[],localRows=[];
+    for(const row of rows){
+      if(ownership.foreignAuth.has(row.id))continue;
+      if(scope===LOCAL_SCOPE){localRows.push(row);continue;}
+      const inOwn=ownership.ownAccount.has(row.id);
+      if(mode==='backfill'){
+        if(inOwn)accountRows.push(row);
+        else localRows.push(row);
+        continue;
+      }
+      if(inOwn){accountRows.push(row);continue;}
+      if(ownership.inLocal.has(row.id))continue;
+      if(Number.isFinite(liveFloor)&&row.at!==null&&row.at<liveFloor){localRows.push(row);continue;}
+      accountRows.push(row);
+    }
+    return {accountRows,localRows};
+  }
+  async filterForeignOwnedRows(scope,rows,{isCurrent=()=>true}={}){
+    if(!scope||!Array.isArray(rows)||!rows.length)return rows||[];
+    const {accountRows,localRows}=await this.partitionRowsForScope(scope,rows,{mode:'live',liveFloor:null,isCurrent});
+    return scope===LOCAL_SCOPE?localRows:accountRows;
   }
   async summary(scope,now=Date.now(),{isCurrent=()=>true,groups=null,quotaAccount=null,preferCachedMaxAgeMs=0,maxWaitMs=0}={}){
     const allBuckets=scope==='all';
     if(!scope||(!allBuckets&&!HASH.test(scope)))return null;
+    const isAuthSingle=!allBuckets&&scope!==LOCAL_SCOPE;
+    const scanAllBuckets=allBuckets||isAuthSingle;
     const {specs,groupInfos}=quotaAccount&&Array.isArray(groups)&&groups.length?buildQuotaWindowSpecs(groups):{specs:[],groupInfos:[]};
     if(specs.length&&this.quotaEstimator&&!this.quotaEstimator.loaded)await this.quotaEstimator.load();
     const winSig=specs.length?'|'+quotaAccount+'|'+specs.map(s=>`${s.id}@${s.idle?'idle':s.resetMinute}`).join(','):'';
@@ -395,7 +464,8 @@ export class UsageLedger{
     };
     const cached=this.caches.get(cacheKey);
     const fallbackCached=cached||this.findFallbackSummaryCache(cacheTag);
-    const unknown=()=>({accountKey:allBuckets?'all-local':scope,timeZone:this.timeZone,today,hoursFrom,days:[],models:[],todayTokens:null,weekTokens:null,monthTokens:null,totalTokens:null,requests:null,unreadableFiles:0,source:this.source,summaryStale:true,...(allBuckets?{accountsCount:0}:{}),...(specs.length?{quotaWindows:{}}:{}),});
+    const unknown=()=>({accountKey:allBuckets?'all-local':scope,timeZone:this.timeZone,today,hoursFrom,days:[],models:[],todayTokens:null,weekTokens:null,monthTokens:null,totalTokens:null,requests:null,unreadableFiles:0,source:this.source,summaryStale:true,...(allBuckets?{accountsCount:0}:(isAuthSingle?{unattributedRequests:0}:{})),...(specs.length?{quotaWindows:{}}:{}),});
+    const empty=()=>({accountKey:allBuckets?'all-local':scope,timeZone:this.timeZone,today,hoursFrom,days:[],models:[],todayTokens:0,weekTokens:0,monthTokens:0,totalTokens:0,unknownTokens:0,unknownRequests:0,partialRequests:0,unreadableFiles:0,requests:0,firstDate:null,updatedAt:new Date(now).toISOString(),source:this.source,...(allBuckets?{accountsCount:0}:(isAuthSingle?{unattributedRequests:0}:{})),...(specs.length?{quotaWindows:{}}:{}),});
     const writing=allBuckets?this.usageWrites.size>0:Boolean(this.usageWrites.get(scope));
     if(writing)return fallbackCached?{...finalize(fallbackCached.value,!cached,false),summaryStale:true}:unknown();
     if(cached&&cached.revision===this.revision)return finalize(cached.value,false,true);
@@ -403,24 +473,34 @@ export class UsageLedger{
       return {...finalize(cached.value,false,false),summaryStale:true};
     }
     const scanRevision=this.revision;
-    const bucketNames=allBuckets?await this.listAccountBuckets():[scope];
+    const discovered=scanAllBuckets?await this.listAccountBuckets():[scope];
     if(!isCurrent())return null;
-    const bucketEntries=[];let hasSqlite=false;
+    const bucketNames=scanAllBuckets?(allBuckets?discovered:[...new Set([scope,...discovered])]):[scope];
+    const bucketEntries=[];let hasSqlite=false,targetHasFiles=false,localHasFiles=false;
     for(const b of bucketNames){
       let files=[];try{files=await readdir(join(this.directory,b));}catch(e){if(e.code!=='ENOENT')throw e;}
+      const active=files.some(name=>/^[a-f0-9]{64}\.(json|sqlite)$/.test(name));
       if(files.some(name=>/^[a-f0-9]{64}\.sqlite$/.test(name)))hasSqlite=true;
+      if(b===scope&&active)targetHasFiles=true;
+      if(b===LOCAL_SCOPE&&active)localHasFiles=true;
       bucketEntries.push({dir:b,files});
+    }
+    if(!allBuckets&&!targetHasFiles){
+      if(!localHasFiles)return empty();
+      if(this.diskSummaryPending||this.diskIndexPending||this.usageWrites.size>0){
+        return fallbackCached?{...finalize(fallbackCached.value,!cached,false),summaryStale:true}:{...empty(),summaryStale:true};
+      }
     }
     if(hasSqlite){
       const dirtySnapshot=this._dirtySources.size?[...this._dirtySources]:null;
-      this.startDiskSummary(scope,now,scanRevision,cacheKey,isCurrent,{buckets:allBuckets?bucketNames:null,quotaAccount,groupInfos,specs,cacheTag,dirtyFiles:dirtySnapshot});
+      this.startDiskSummary(scope,now,scanRevision,cacheKey,isCurrent,{buckets:scanAllBuckets?bucketNames:null,quotaAccount,groupInfos,specs,cacheTag,dirtyFiles:dirtySnapshot});
       return fallbackCached?{...finalize(fallbackCached.value,!cached,false),summaryStale:true}:unknown();
     }
     // Never open the shared SQLite index on the main thread while a worker is
     // already updating it, and offload multi-file (>16) foreground polls to the
     // disk worker even when the SQLite index already exists so synchronous
     // DatabaseSync calls cannot freeze the event loop past maxWaitMs.
-    if(maxWaitMs>0&&this.diskSummaryPending){
+    if(maxWaitMs>0&&(this.diskSummaryPending||this.diskIndexPending)){
       return fallbackCached?{...finalize(fallbackCached.value,!cached,false),summaryStale:true}:unknown();
     }
     if(maxWaitMs>0&&this.readSummaryRecord===UsageLedger.prototype.readSummaryRecord){
@@ -431,7 +511,7 @@ export class UsageLedger{
       if(totalFiles>16){
         if(!isCurrent())return null;
         const dirtySnapshot=this._dirtySources.size?[...this._dirtySources]:null;
-        this.startDiskSummary(scope,now,scanRevision,cacheKey,isCurrent,{buckets:allBuckets?bucketNames:null,quotaAccount,groupInfos,specs,cacheTag,dirtyFiles:dirtySnapshot,revisionRetryMs:2000});
+        this.startDiskSummary(scope,now,scanRevision,cacheKey,isCurrent,{buckets:scanAllBuckets?bucketNames:null,quotaAccount,groupInfos,specs,cacheTag,dirtyFiles:dirtySnapshot,revisionRetryMs:2000});
         const pending=this.diskSummaryPending;
         if(pending){
           let timer;
@@ -528,7 +608,7 @@ export function weekStart(date){const d=new Date(date+'T00:00:00Z');d.setUTCDate
 
 export class DesktopUsage{
   constructor(store,ledger=new UsageLedger(),{host=null,discoverLocal=null,owns=()=>true,disposeLedger=true,now=Date.now,sliceMs=1500,continueDelay=1200,itemDelay=undefined,
-    maxCandidates=20,maxCandidatesPerSlice=8,maxPassMs=15000,maxMapEntries=4096,localScanMs=30000,memorySoftLimitBytes=128*1024*1024,
+    maxCandidates=20,maxCandidatesPerSlice=8,maxPassMs=15000,maxMapEntries=4096,localScanMs=30000,memorySoftLimitBytes=128*1024*1024,liveAttributionGraceMs=null,
     liveMaxConversations=16,liveMaxRows=8192,liveMaxBytes=4*1024*1024,liveMaxGroups=128,liveMaxRecoveryGuards=16,liveMaxRecoveries=256,liveRetryMs=1000,livePollMs=1000,liveRecoveryPollMs=1000,liveBackgroundPollMs=1000,liveBackgroundRetryMs=60000,pricing=null}={}){
     this.store=store;this.ledger=ledger;this.disposeLedger=disposeLedger!==false;this.fingerprints=new Map();this.host=host;this.owns=()=>owns()===true;this.now=now;
     this.lastModels=[];
@@ -536,6 +616,7 @@ export class DesktopUsage{
     if(this.pricing?.init)void this.pricing.init();
     this.discoverLocal=discoverLocal||(()=>host?discoverLocalConversations({host}):Promise.resolve({conversations:[],errors:0}));
     this.customDiscover=Boolean(discoverLocal);this.localScanMs=localScanMs;this.localScanAt=-Infinity;this.localScanResult=null;this.memorySoftLimitBytes=memorySoftLimitBytes;
+    this.liveAttributionGraceMs=Number.isFinite(liveAttributionGraceMs)&&liveAttributionGraceMs>=0?liveAttributionGraceMs:null;this.liveAttributionFloor=null;this.lastAttributedScope=null;
     this.sliceMs=sliceMs;this.continueDelay=continueDelay;this.itemDelay=Number.isFinite(itemDelay)&&itemDelay>=0?itemDelay:(continueDelay>=100?80:0);this.maxCandidates=maxCandidates;this.maxCandidatesPerSlice=maxCandidatesPerSlice;
     this.maxPassMs=maxPassMs;this.maxMapEntries=maxMapEntries;this.fullRemaining=new Map();this.fullJournal=null;this.fullMissing=0;this.passSeen=new Set();this.passFailures=new Set();this.readFailures=new Map();this.delegatedCandidates=new Map();
     this.liveMaxConversations=liveMaxConversations;this.liveMaxRows=liveMaxRows;this.liveMaxBytes=liveMaxBytes;this.liveMaxGroups=liveMaxGroups;this.liveMaxRecoveryGuards=liveMaxRecoveryGuards;this.liveMaxRecoveries=liveMaxRecoveries;this.liveRetryMs=liveRetryMs;this.livePollMs=livePollMs;
@@ -564,6 +645,31 @@ export class DesktopUsage{
       return;
     }
     await this.ledger.ingest(scope,id,raw,{isCurrent:current});
+  }
+  async ingestBackfill(scope,id,raw,{isCurrent}){
+    if(!isCurrent())return;this.rememberDelegates(scope,id,raw);
+    if(this.ledger.ingest!==UsageLedger.prototype.ingest){
+      await this.ledger.ingest(LOCAL_SCOPE,id,raw,{isCurrent});
+      return;
+    }
+    const rows=usageRecords(raw,id);
+    const {accountRows,localRows}=await this.ledger.partitionRowsForScope(scope,rows,{mode:'backfill',isCurrent});
+    if(!isCurrent())return;
+    if(accountRows.length)await this.ledger.ingestRows(scope,id,accountRows,{isCurrent});
+    if(!isCurrent())return;
+    if(localRows.length)await this.ledger.ingestRows(LOCAL_SCOPE,id,localRows,{isCurrent});
+  }
+  isLiveActive(scope,id){
+    if(!scope||scope===LOCAL_SCOPE||!id)return false;
+    const cid=String(id).toLowerCase(),key=scope+':'+cid;
+    if(this.liveStates.has(key)||this.liveRecoveries.has(key))return true;
+    const tasks=this.store.delegated?.tasks;
+    if(tasks){
+      for(const task of tasks.values()){
+        if(task.scope===scope&&(task.requested||task.collecting)&&(task.id===cid||task.children?.has(cid)))return true;
+      }
+    }
+    return false;
   }
   // Foreground metrics do not await usage persistence: a SQLite import or
   // summary can take seconds. Only bounded numeric rows cross this boundary.
@@ -612,8 +718,18 @@ export class DesktopUsage{
   refreshLiveScope(){
     const scope=this.owns()&&!this.disposed?this.writeScope():null,epoch=scope?this.store.epoch:null;
     if(scope===this.liveScope&&epoch===this.liveEpoch)return;
+    const prevAuthScope=this.lastAttributedScope;
     for(const state of this.liveStates.values())this.dropLiveState(state);
-    this.liveRecoveries.clear();this.liveUnknownOverflow=false;this.liveScope=scope;this.liveEpoch=epoch;this.updateLiveError();
+    this.liveRecoveries.clear();this.liveUnknownOverflow=false;this.liveScope=scope;this.liveEpoch=epoch;
+    if(this.liveAttributionGraceMs!==null&&scope&&scope!==LOCAL_SCOPE){
+      const switchedFromOther=Boolean(prevAuthScope&&prevAuthScope!==scope);
+      const grace=switchedFromOther?Math.min(this.liveAttributionGraceMs,30000):this.liveAttributionGraceMs;
+      this.liveAttributionFloor=this.now()-grace;
+      this.lastAttributedScope=scope;
+    }else{
+      this.liveAttributionFloor=null;
+    }
+    this.updateLiveError();
   }
   stageLiveRows(state,rows,guardKey,guard,{front=false,foregroundVersion=undefined}={}){
     this.pruneLiveGroups(state);
@@ -700,9 +816,12 @@ export class DesktopUsage{
     try{
       if(state.batch){
         const batch=state.batch,current=()=>state.current()&&guardActive(batch.guard);
-        const ownedRows=await this.ledger.filterForeignOwnedRows(state.scope,[...batch.rows.values()],{isCurrent:current});
+        const liveFloor=state.scope!==LOCAL_SCOPE?this.liveAttributionFloor:null;
+        const {accountRows,localRows}=await this.ledger.partitionRowsForScope(state.scope,[...batch.rows.values()],{mode:'live',liveFloor,isCurrent:current});
         if(!state.current())return;
-        if(ownedRows.length)await this.ledger.ingestRows(state.scope,state.id,ownedRows,{isCurrent:current});
+        if(accountRows.length)await this.ledger.ingestRows(state.scope,state.id,accountRows,{isCurrent:current});
+        if(!state.current())return;
+        if(localRows.length)await this.ledger.ingestRows(LOCAL_SCOPE,state.id,localRows,{isCurrent:current});
         if(!state.current())return;
         this.releaseLiveGroup(batch);state.batch=null;if(state.failureKind==='write'){state.failed=false;state.failureKind=null;state.failures=0;}if(current())state.persistedForegroundVersion=batch.foregroundVersion;
       }else{
@@ -756,9 +875,16 @@ export class DesktopUsage{
     this.scheduleLive(state,this.liveBackgroundPollMs);
   }
   async ingestDisk(scope,id,jobDb,{isCurrent=()=>true}={}){
-    const epoch=this.store.epoch,current=()=>!this.disposed&&this.owns()&&scope===this.writeScope()&&epoch===this.store.epoch&&isCurrent()===true;
-    if(!current())return;await this.ledger.ingestDisk(scope,id,jobDb,{isCurrent:current});
+    this.refreshLiveScope();
+    const epoch=this.store.epoch,liveFloor=scope!==LOCAL_SCOPE?this.liveAttributionFloor:null;
+    const current=()=>!this.disposed&&this.owns()&&scope===this.writeScope()&&epoch===this.store.epoch&&isCurrent()===true;
     if(!current())return;
+    const result=await this.ledger.ingestDisk(scope,id,jobDb,{isCurrent:current,filterForeign:true,liveFloor});
+    if(!current())return;
+    if(scope!==LOCAL_SCOPE&&result?.hasHistoricalLocal){
+      await this.ledger.ingestDisk(LOCAL_SCOPE,id,jobDb,{isCurrent:current,filterForeign:true,historicalBefore:liveFloor});
+      if(!current())return;
+    }
     const state=this.liveStates.get(scope+':'+String(id).toLowerCase());
     if(state?.needsDisk&&state.backgroundRequested&&state.epoch===epoch&&this.liveRecoveryCurrent(state)){state.backgroundCommitted=true;this.scheduleLive(state,0);}
   }
@@ -821,7 +947,8 @@ export class DesktopUsage{
       if(forceFull||this.sliceMs===0){this.fullRemaining=new Map(candidates);this.fullMissing=missing;this.passSeen.clear();this.passFailures.clear();completePass=true;}
     }
     const reused=!forceFull&&completePass&&this.fullJournal;
-    let journal=reused?this.fullJournal:this.host?await this.ledger.backfillState(scope,this.host,{preferred:[...candidates.keys()].map(hash)}):{};
+    const checkpointScope=LOCAL_SCOPE;
+    let journal=reused?this.fullJournal:this.host?await this.ledger.backfillState(checkpointScope,this.host,{preferred:[...candidates.keys()].map(hash)}):{};
     if(!reused&&journal.checkpointPartial)missing++;
     if(completePass)this.fullJournal=journal;
     const ordered=[...candidates.values()].sort((a,b)=>{
@@ -843,6 +970,7 @@ export class DesktopUsage{
       const signature=hash('delegation-v1:'+c.id+':'+(c.signature||'')+mark),old=journal[key];
       const unchanged=old?.signature===signature;
       const forced=this.fullRemaining.has(c.id);
+      if(this.isLiveActive(scope,c.id)){this.fullRemaining.delete(c.id);continue;}
       if(!forced&&this.passSeen.has(c.id))continue;
       if(!forced&&unchanged&&old?.state==='retry'&&old.retryAt>this.now()){this.passFailures.add(c.id);continue;}
       const cached=s&&this.fingerprints.get(c.id)===mark&&!/RUNNING/.test(s.status||'');
@@ -894,7 +1022,8 @@ export class DesktopUsage{
         const stable=!c.readSignature||await c.readSignature()===c.signature;
         if(!current())return {current};
         if(!stable)throw Error('History changed during import');
-        await this.ingest(scope,c.id,raw);if(!current())return {current};
+        if(this.isLiveActive(scope,c.id)){await yieldToLiveRequests();continue;}
+        await this.ingestBackfill(scope,c.id,raw,{isCurrent:current});if(!current())return {current};
         this.fingerprints.set(c.id,mark);this.capMap(this.fingerprints);
         this.passFailures.delete(c.id);
         this.readFailures.delete(c.id);
@@ -912,7 +1041,7 @@ export class DesktopUsage{
     // this bounded slice; do not rewrite the whole checkpoint after every ID.
     if(dirty){
       const preferred=[...new Set([...candidates.keys(),...this.passSeen,...this.fullRemaining.keys()])].map(hash);
-      const saved=await this.ledger.saveBackfillState(scope,this.host,journal,{preferred,isCurrent:current});
+      const saved=await this.ledger.saveBackfillState(checkpointScope,this.host,journal,{preferred,isCurrent:current});
       if(!current())return {current};if(saved)journal=saved;if(completePass)this.fullJournal=journal;
     }
     if(completePass){this.fullMissing=missing;if(this.fullRemaining.size>0)more=true;else this.fullJournal=null;}

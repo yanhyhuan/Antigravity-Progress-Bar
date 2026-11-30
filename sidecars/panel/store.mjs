@@ -12,11 +12,12 @@ import {delegatedIds} from './delegation.mjs';
 
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOCAL_SCOPE = createHash('sha256').update('ag-pulse:local-unauthenticated').digest('hex');
-const BACKGROUND_RECHECK_MS=5*60*1000, BACKGROUND_MANUAL_COOLDOWN_MS=10*1000;
+const BACKGROUND_RECHECK_MS=5*60*1000, BACKGROUND_MANUAL_COOLDOWN_MS=10*1000, DEFAULT_IDENTITY_TTL_MS=3000;
 const settledStatus=s=>/IDLE|DONE|COMPLETED|CANCELLED|CANCELED|STOPPED|FAILED|ERROR/.test(String(s||''));
 export class MetricsStore {
-  constructor(client = new AntigravityClient(), { history = new SessionHistory(), onTrajectory = null, onBackgroundResult = null, background = undefined, transcripts = new TranscriptReader(), owns=()=>true, maxCachedSessions=32 } = {}) {
+  constructor(client = new AntigravityClient(), { history = new SessionHistory(), onTrajectory = null, onBackgroundResult = null, background = undefined, transcripts = new TranscriptReader(), owns=()=>true, maxCachedSessions=32, identityTtlMs=DEFAULT_IDENTITY_TTL_MS } = {}) {
     this.client = client; this.history = history; this.onTrajectory=onTrajectory; this.onBackgroundResult=onBackgroundResult; this.transcripts=transcripts; this.owns=owns; this.maxCachedSessions=maxCachedSessions;
+    this.identityTtlMs=Number.isFinite(identityTtlMs)&&identityTtlMs>=0?identityTtlMs:DEFAULT_IDENTITY_TTL_MS;
     this.background=background===undefined?(typeof client.streamTrajectoryPage==='function'&&history.directory?new BackgroundStatistics({directory:join(dirname(history.directory),'collection-jobs'),owns:()=>this.owned(),onComplete:(...args)=>this.acceptBackground(...args)}):null):background;
     if(this.background&&client.reader)client.reader.isBackgroundManaged=id=>this.sessions.get(id)?.backgroundOnly===true;
     this.delegated=new DelegatedUsage(client,{owns,
@@ -35,6 +36,8 @@ export class MetricsStore {
   quotaAt = 0;
   quotaPending = null;
   identity = null;
+  identityAt = 0;
+  identityPending = null;
   serverPid = null;
   summaries = [];
   summariesAt = 0;
@@ -85,18 +88,56 @@ export class MetricsStore {
     return {...saved.metrics,transcriptRestoredFromHistory:!!saved.metrics.transcriptStats,restoredFromHistory:true,savedAt:saved.savedAt};
   }
 
-  async refreshQuota(force = false) {
+  applyIdentity(identity) {
+    this.identityAt = Date.now();
+    if (identity === this.identity) return false;
+    this.epoch++;
+    this.background?.reset();
+    this.delegated.reset();
+    this.transcripts?.reset();
+    this.client.resetTrajectories?.();
+    this.quota = null;
+    this.quotaAt = 0;
+    this.sessions.clear();
+    this.summaries = [];
+    this.summariesAt = 0;
+    this.clearUsagePersistenceErrors();
+    this.identity = identity;
+    return true;
+  }
+
+  async refreshIdentity({ force = false } = {}) {
     if (!this.owned()) throw new Error('后台已重新连接，请等待刷新');
-    if (!force && this.quota && Date.now() - this.quotaAt < 60000) return;
-    if (this.quotaPending) return this.quotaPending;
+    if (!force && this.identityAt > 0 && Date.now() - this.identityAt < this.identityTtlMs) return false;
+    if (this.identityPending) return this.identityPending;
     const epoch = this.epoch;
-    this.quotaPending = (async () => {
+    this.identityPending = (async () => {
       const user = await this.client.call('GetUserStatus');
       if (!this.owned() || epoch !== this.epoch) throw new Error('后台已重新连接，请等待刷新');
       const email = user.userStatus?.email;
       const identity = email ? createHash('sha256').update(email).digest('hex') : null;
-      if (identity !== this.identity) { this.background?.reset();this.delegated.reset();this.transcripts?.reset(); this.client.resetTrajectories?.(); this.quota = null; this.quotaAt = 0; this.sessions.clear(); this.summaries = []; this.summariesAt = 0;this.clearUsagePersistenceErrors(); }
-      this.identity = identity;
+      return this.applyIdentity(identity);
+    })().finally(() => { this.identityPending = null; });
+    return this.identityPending;
+  }
+
+  async refreshQuota(force = false) {
+    if (!this.owned()) throw new Error('后台已重新连接，请等待刷新');
+    let identityAlreadyChecked = false;
+    if (!force && this.quota && Date.now() - this.quotaAt < 60000) {
+      if (this.quotaPending) return this.quotaPending;
+      const changed = await this.refreshIdentity();
+      if (!changed && this.quota) return;
+      identityAlreadyChecked = true;
+    }
+    if (this.quotaPending) return this.quotaPending;
+    if (!identityAlreadyChecked) {
+      await this.refreshIdentity({ force: true });
+      if (!this.owned()) throw new Error('后台已重新连接，请等待刷新');
+    }
+    if (this.quotaPending) return this.quotaPending;
+    const epoch = this.epoch, identity = this.identity;
+    this.quotaPending = (async () => {
       const response = await this.client.call('RetrieveUserQuotaSummary',force?{forceRefresh:true}:{});
       if (!this.owned() || epoch !== this.epoch || identity !== this.identity) throw new Error('后台已重新连接，请等待刷新');
       this.quota = quotaMetrics(response);
@@ -223,7 +264,7 @@ export class MetricsStore {
       const server = await this.client.discover();
       if (!this.owned()) throw new Error('后台已重新连接，请等待刷新');
       if (server.pid !== this.serverPid) {
-        this.epoch++; this.background?.reset();this.delegated.reset();this.transcripts?.reset(); this.quota = null; this.quotaAt = 0; this.sessions.clear(); this.identity = null; this.summaries = []; this.summariesAt = 0; this.serverPid = server.pid;this.clearUsagePersistenceErrors();
+        this.epoch++; this.background?.reset();this.delegated.reset();this.transcripts?.reset(); this.quota = null; this.quotaAt = 0; this.sessions.clear(); this.identity = null; this.identityAt = 0; this.summaries = []; this.summariesAt = 0; this.serverPid = server.pid;this.clearUsagePersistenceErrors();
       }
       try { await this.refreshQuota(force || quotaRefresh); }
       catch (e) { connection = this.quota ? 'stale' : 'offline'; error = e.message; }

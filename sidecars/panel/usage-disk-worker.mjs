@@ -6,8 +6,9 @@ import {lstat,stat} from 'node:fs/promises';
 import {dirname} from 'node:path';
 import {TrajectoryJson} from './trajectory-json.mjs';
 import {classifyQuotaGroupId} from './usage.mjs';
-import {syncAndSummarizeIndex} from './usage-index.mjs';
+import {syncAndSummarizeIndex,syncOwnershipIndex} from './usage-index.mjs';
 const keys=['uncached','cacheRead','cacheWrite','output'],HASH=/^[a-f0-9]{64}$/;
+const rowTotal=r=>keys.reduce((n,k)=>n+(r[k]??0),0);
 const valid=r=>r&&HASH.test(r.id)&&typeof r.model==='string'&&r.model.length<=120&&(r.at===null||Number.isSafeInteger(r.at)&&r.at>=0)&&keys.every(k=>r[k]===null||Number.isSafeInteger(r[k])&&r[k]>=0);
 const budget=256*1024*1024,cancel=new Int32Array(workerData.cancel),sleeper=new Int32Array(new SharedArrayBuffer(4));let operations=0;
 function check(){if(Atomics.load(cancel,0))throw Error('Usage operation cancelled');if(++operations%512===0)Atomics.wait(sleeper,0,0,1);}
@@ -44,22 +45,63 @@ async function unchangedDiskRows(){
 }
 async function merge(){
  if(await unchangedDiskRows())return {changed:false};
+ let indexDb=null;
+ if(workerData.filterForeign&&workerData.jobDb&&workerData.rootDirectory){
+  indexDb=await syncOwnershipIndex({
+   directory:workerData.rootDirectory,
+   localScope:workerData.localScope||'',
+   timeZone:workerData.timeZone||'Asia/Shanghai',
+   dirtyFiles:Array.isArray(workerData.dirtyFiles)&&workerData.dirtyFiles.length?new Set(workerData.dirtyFiles):null,
+   onCheck:check,
+   yieldEveryMs:0,
+  });
+ }
  const db=database(workerData.staging);try{
   const put=db.prepare('INSERT INTO records VALUES(?,?) ON CONFLICT(id) DO UPDATE SET j=excluded.j'),get=db.prepare('SELECT j FROM records WHERE id=?');
   const mergeRow=row=>{check();const value=get.get(row.id),old=value?JSON.parse(value.j):null;put.run(row.id,JSON.stringify(mergedRecord(row,old)));};
+  let addedFromJob=0,hasHistoricalLocal=false;
+  const isOwn=indexDb?indexDb.prepare('SELECT 1 FROM source_rows WHERE account = ? AND request_id = ? LIMIT 1'):null;
+  const isOtherAuth=indexDb?indexDb.prepare('SELECT 1 FROM source_rows WHERE account != ? AND account != ? AND request_id = ? LIMIT 1'):null;
+  const isLocal=indexDb&&workerData.localScope?indexDb.prepare('SELECT MAX(total) AS total, MAX(CASE WHEN at IS NOT NULL THEN 1 ELSE 0 END) AS has_at FROM source_rows WHERE account = ? AND request_id = ?'):null;
+  const acceptJobRow=row=>{
+   if(!workerData.filterForeign){mergeRow(row);addedFromJob++;return;}
+   const localScope=workerData.localScope||'';
+   if(isOtherAuth?.get(workerData.scope,localScope,row.id))return;
+   if(localScope&&workerData.scope===localScope){
+    if(Number.isFinite(workerData.historicalBefore)){
+     const localInfo=isLocal?.get(localScope,row.id);
+     const inLocal=localInfo?.total!==null&&localInfo?.total!==undefined;
+     if(!inLocal&&(row.at===null||row.at>=workerData.historicalBefore))return;
+    }
+    mergeRow(row);addedFromJob++;return;
+   }
+   if(isOwn?.get(workerData.scope,row.id)){mergeRow(row);addedFromJob++;return;}
+   const localInfo=isLocal?.get(localScope,row.id);
+   if(localInfo?.total!==null&&localInfo?.total!==undefined){
+    if(rowTotal(row)>localInfo.total||(row.at!==null&&!localInfo.has_at))hasHistoricalLocal=true;
+    return;
+   }
+   if(Number.isFinite(workerData.liveFloor)&&row.at!==null&&row.at<workerData.liveFloor){hasHistoricalLocal=true;return;}
+   mergeRow(row);addedFromJob++;
+  };
   db.exec('BEGIN');
   if(workerData.previous)await rows(workerData.previous,mergeRow);
-  if(workerData.jobDb)await rows(workerData.jobDb,mergeRow,{job:true});
+  if(workerData.jobDb)await rows(workerData.jobDb,acceptJobRow,{job:true});
   else for(const row of workerData.records||[]){if(!valid(row))throw Error('Invalid usage record');mergeRow(row);}
-  check();db.exec('COMMIT');return {changed:true,records:db.prepare('SELECT count(*) n FROM records').get().n};
- }finally{db.close();}
+  check();db.exec('COMMIT');
+  const count=db.prepare('SELECT count(*) n FROM records').get().n;
+  if(workerData.filterForeign&&workerData.jobDb&&addedFromJob===0&&(!workerData.previous||workerData.previous.endsWith('.sqlite'))){
+   return {changed:false,records:count,hasHistoricalLocal};
+  }
+  return {changed:true,records:count,hasHistoricalLocal};
+ }finally{db.close();if(indexDb){try{indexDb.close();}catch{}}}
 }
 async function summarize(){
  const rootDirectory=workerData.rootDirectory||(workerData.scope==='all'?workerData.directory:dirname(workerData.directory));
  return syncAndSummarizeIndex({
   directory:rootDirectory,
   scope:workerData.scope,
-  buckets:workerData.scope==='all'?workerData.buckets:null,
+  buckets:workerData.buckets||null,
   now:workerData.now,
   timeZone:workerData.timeZone||'Asia/Shanghai',
   source:workerData.source||'desktop-local',

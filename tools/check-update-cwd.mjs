@@ -50,7 +50,7 @@ if(process.argv[2]==='--child'){
  const alias=join(home,'.gemini');
  try{
   await mkdir(home);
-  if(relocated){const storage=join(fixture,'relocated storage','.gemini');await mkdir(storage,{recursive:true});await symlink(storage,alias,process.platform==='win32'?'junction':'dir');}
+  if(relocated){const storage=join(fixture,'alt home','.gemini');await mkdir(storage,{recursive:true});await symlink(storage,alias,process.platform==='win32'?'junction':'dir');}
   const logical=join(alias,'config','plugins','antigravity-pulse');await mkdir(logical,{recursive:true});
   const target=physical?await realpath(logical):logical,panel=join(target,'sidecars','panel'),data=runtimeData?join(panel,'data'):join(home,'data'),harness=join(home,'compat','update-worker.py'),archive=join(home,'fixture.zip'),shim=join(home,'agy-node.cmd'),launcher=join(home,'source space 中文 & safe','check-update-cwd.mjs');
   await mkdir(panel,{recursive:true});await mkdir(dirname(harness),{recursive:true});await mkdir(data);

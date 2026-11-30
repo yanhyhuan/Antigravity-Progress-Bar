@@ -15,7 +15,7 @@ const pricing=createRequire(import.meta.url)('../../compat/pricing.cjs')();
 export const INDEX_FILENAME='.usage-index-v1.sqlite';
 export const HOUR_DAYS=120;
 export const HOURS_BUDGET=1.5*1024*1024;
-const SCHEMA_VERSION='2-hours-v1';
+const SCHEMA_VERSION='3-hours-v1';
 const HASH=/^[a-f0-9]{64}$/;
 const FILE_PATTERN=/^[a-f0-9]{64}\.(json|sqlite)$/;
 const KEYS=['uncached','cacheRead','cacheWrite','output'];
@@ -187,8 +187,13 @@ function ensureSchema(db,timeZone){
   const getMeta=db.prepare('SELECT value FROM index_meta WHERE key=?');
   const setMeta=db.prepare('INSERT INTO index_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
   const version=getMeta.get('schema_version')?.value;
-  if(version&&version!==SCHEMA_VERSION)throw Error('USAGE_INDEX_SCHEMA_MISMATCH');
-  if(!version)setMeta.run('schema_version',SCHEMA_VERSION);
+  if(version&&version!==SCHEMA_VERSION){
+    // Plain v2/v3 omit hours, and older fork caches include ambiguous account rows.
+    // Rebuild this derived index from the original ledgers for either layout.
+    throw Error('USAGE_INDEX_SCHEMA_MISMATCH');
+  }else if(!version){
+    setMeta.run('schema_version',SCHEMA_VERSION);
+  }
   const savedZone=getMeta.get('time_zone')?.value;
   if(!savedZone){
     setMeta.run('time_zone',timeZone);
@@ -244,7 +249,7 @@ async function openIndexDb(directory,timeZone,{busyTimeoutMs=5000}={}){
   throw Error('Failed to open usage index');
 }
 
-export function emptySummary({allBuckets,scope,timeZone,today,hoursFrom,now,source,hasSpecs}){
+export function emptySummary({allBuckets,scope,localScope='',timeZone,today,hoursFrom,now,source,hasSpecs}){
   return {
     accountKey:allBuckets?'all-local':scope,
     timeZone,
@@ -264,7 +269,7 @@ export function emptySummary({allBuckets,scope,timeZone,today,hoursFrom,now,sour
     firstDate:null,
     updatedAt:new Date(now).toISOString(),
     source,
-    ...(allBuckets?{accountsCount:0}:{}),
+    ...(allBuckets?{accountsCount:0}:(!localScope||scope!==localScope?{unattributedRequests:0}:{})),
     ...(hasSpecs?{quotaWindowCounts:{}}:{}),
   };
 }
@@ -316,7 +321,7 @@ export async function indexExists(directory){
   try{return (await lstat(join(directory,INDEX_FILENAME))).isFile();}catch{return false;}
 }
 
-async function syncActiveFilesIntoDb(db,{activeMap,allBuckets,accountsFilter=null,resolveDay,resolveHour,readRecord=null,dirtyFiles=null,onCheck=null,yieldEveryMs=0}){
+async function syncActiveFilesIntoDb(db,{activeMap,allBuckets,accountsFilter=null,excludeAccount='',resolveDay,resolveHour,readRecord=null,dirtyFiles=null,onCheck=null,yieldEveryMs=0}){
   const deleteRowsBySource=db.prepare('DELETE FROM source_rows WHERE source_id=?');
   const deleteFileBySource=db.prepare('DELETE FROM source_files WHERE source_id=?');
   const insertFile=db.prepare(
@@ -337,18 +342,23 @@ async function syncActiveFilesIntoDb(db,{activeMap,allBuckets,accountsFilter=nul
     'WHERE excluded.total>source_rows.total'
   );
 
-  // Sweep any leftover staging rows from a previously terminated worker.
-  db.exec('BEGIN IMMEDIATE');
-  try{
-    db.exec("DELETE FROM source_rows WHERE source_id IN (SELECT source_id FROM source_files WHERE filename LIKE '.staging:%');");
-    db.exec("DELETE FROM source_files WHERE filename LIKE '.staging:%';");
-    db.exec('COMMIT');
-  }catch(e){try{db.exec('ROLLBACK');}catch{}throw e;}
+  // Sweep any leftover staging rows from a previously terminated worker without
+  // starting a write transaction on the common clean path.
+  if(db.prepare("SELECT 1 FROM source_files WHERE filename LIKE '.staging:%' LIMIT 1").get()){
+    db.exec('BEGIN IMMEDIATE');
+    try{
+      db.exec("DELETE FROM source_rows WHERE source_id IN (SELECT source_id FROM source_files WHERE filename LIKE '.staging:%');");
+      db.exec("DELETE FROM source_files WHERE filename LIKE '.staging:%';");
+      db.exec('COMMIT');
+    }catch(e){try{db.exec('ROLLBACK');}catch{}throw e;}
+  }
 
   // Load tracked source files for the scanned scope.
   let existingRows;
   if(allBuckets){
     existingRows=db.prepare('SELECT source_id,account,filename,size,mtime_ns,ctime_ns,ino,unreadable,row_count,is_sqlite FROM source_files').all();
+  }else if(excludeAccount){
+    existingRows=db.prepare('SELECT source_id,account,filename,size,mtime_ns,ctime_ns,ino,unreadable,row_count,is_sqlite FROM source_files WHERE account!=?').all(excludeAccount);
   }else if(Array.isArray(accountsFilter)&&accountsFilter.length>1){
     const ph=accountsFilter.map(()=>'?').join(',');
     existingRows=db.prepare(`SELECT source_id,account,filename,size,mtime_ns,ctime_ns,ino,unreadable,row_count,is_sqlite FROM source_files WHERE account IN (${ph})`).all(...accountsFilter);
@@ -592,14 +602,116 @@ async function syncActiveFilesIntoDb(db,{activeMap,allBuckets,accountsFilter=nul
   }
 
   if(touchedAccounts.size){
-    const delCache=db.prepare('DELETE FROM scope_summary_cache WHERE scope=?');
     db.exec('BEGIN IMMEDIATE');
     try{
-      delCache.run('all');
-      for(const acct of touchedAccounts)delCache.run(acct);
+      // Cross-account conflict reconciliation means a change in one bucket can
+      // affect another authenticated bucket's summary or unattributed counts.
+      db.exec('DELETE FROM scope_summary_cache');
       db.exec('COMMIT');
     }catch(e){try{db.exec('ROLLBACK');}catch{}throw e;}
   }
+}
+
+export async function syncOwnershipIndex({
+  directory,
+  localScope='',
+  includeLocal=true,
+  timeZone='Asia/Shanghai',
+  readRecord=null,
+  dirtyFiles=null,
+  onCheck=null,
+  yieldEveryMs=0,
+  busyTimeoutMs=5000,
+}={}){
+  if(!directory)return null;
+  onCheck?.();
+  const discovered=await discoverBuckets(directory,'all',null);
+  onCheck?.();
+  const buckets=includeLocal||!localScope?discovered:discovered.filter(b=>b.dir!==localScope);
+  const activeMap=new Map();
+  const accounts=[];
+  for(const entry of buckets){
+    accounts.push(entry.dir);
+    for(const filename of activeFilesForBucket(entry.files)){
+      activeMap.set(`${entry.dir}/${filename}`,{
+        account:entry.dir,
+        filename,
+        fullPath:join(directory,entry.dir,filename),
+        isSqlite:filename.endsWith('.sqlite')?1:0,
+      });
+    }
+  }
+  if(activeMap.size===0&&!(await indexExists(directory)))return null;
+  const db=await openIndexDb(directory,timeZone,{busyTimeoutMs});
+  try{
+    const scanAll=includeLocal||!localScope;
+    await syncActiveFilesIntoDb(db,{
+      activeMap,
+      allBuckets:scanAll,
+      accountsFilter:scanAll?null:accounts,
+      excludeAccount:scanAll?'':localScope,
+      resolveDay:createDateKeyResolver(timeZone),
+      resolveHour:createHourKeyResolver(timeZone),
+      readRecord,
+      dirtyFiles,
+      onCheck,
+      yieldEveryMs,
+    });
+    return db;
+  }catch(error){
+    try{db.close();}catch{}
+    throw error;
+  }
+}
+
+export async function classifyRequestOwnership({
+  directory,
+  scope,
+  localScope='',
+  includeLocal=true,
+  requestIds=[],
+  timeZone='Asia/Shanghai',
+  readRecord=null,
+  dirtyFiles=null,
+  onCheck=null,
+  yieldEveryMs=0,
+  busyTimeoutMs=250,
+}={}){
+  const ownAccount=new Set(),foreignAuth=new Set(),inLocal=new Set();
+  if(!directory||!Array.isArray(requestIds)||!requestIds.length)return {ownAccount,foreignAuth,inLocal};
+  const uniqueIds=[...new Set(requestIds.filter(id=>HASH.test(id)))];
+  if(!uniqueIds.length)return {ownAccount,foreignAuth,inLocal};
+  const db=await syncOwnershipIndex({
+    directory,
+    localScope,
+    includeLocal,
+    timeZone,
+    readRecord,
+    dirtyFiles,
+    onCheck,
+    yieldEveryMs,
+    busyTimeoutMs,
+  });
+  if(!db)return {ownAccount,foreignAuth,inLocal};
+  try{
+    const CHUNK=400;
+    for(let i=0;i<uniqueIds.length;i+=CHUNK){
+      onCheck?.();
+      const slice=uniqueIds.slice(i,i+CHUNK);
+      const ph=slice.map(()=>'?').join(',');
+      const stmt=db.prepare(
+        `SELECT DISTINCT request_id, account FROM source_rows WHERE request_id IN (${ph})`
+      );
+      for(const row of stmt.all(...slice)){
+        if(localScope&&row.account===localScope)inLocal.add(row.request_id);
+        else if(scope&&row.account===scope)ownAccount.add(row.request_id);
+        else foreignAuth.add(row.request_id);
+      }
+    }
+  }finally{
+    db.close();
+  }
+  return {ownAccount,foreignAuth,inLocal};
 }
 
 export async function findForeignRequestIds({
@@ -615,56 +727,22 @@ export async function findForeignRequestIds({
   busyTimeoutMs=250,
 }={}){
   const foreign=new Set();
-  if(!directory||!scope||scope===localScope||!Array.isArray(requestIds)||!requestIds.length)return foreign;
-  const uniqueIds=[...new Set(requestIds.filter(id=>HASH.test(id)))];
-  if(!uniqueIds.length)return foreign;
-  onCheck?.();
-  const buckets=await discoverBuckets(directory,'all',null);
-  onCheck?.();
-  const otherBuckets=buckets.filter(b=>b.dir!==scope&&b.dir!==localScope&&activeFilesForBucket(b.files).length>0);
-  if(!otherBuckets.length)return foreign;
-
-  const activeMap=new Map();
-  const otherAccounts=[];
-  for(const entry of otherBuckets){
-    otherAccounts.push(entry.dir);
-    for(const filename of activeFilesForBucket(entry.files)){
-      activeMap.set(`${entry.dir}/${filename}`,{
-        account:entry.dir,
-        filename,
-        fullPath:join(directory,entry.dir,filename),
-        isSqlite:filename.endsWith('.sqlite')?1:0,
-      });
-    }
-  }
-
-  const db=await openIndexDb(directory,timeZone,{busyTimeoutMs});
-  try{
-    await syncActiveFilesIntoDb(db,{
-      activeMap,
-      allBuckets:false,
-      accountsFilter:otherAccounts,
-      resolveDay:createDateKeyResolver(timeZone),
-      resolveHour:createHourKeyResolver(timeZone),
-      readRecord,
-      dirtyFiles,
-      onCheck,
-      yieldEveryMs,
-    });
-    const CHUNK=400;
-    for(let i=0;i<uniqueIds.length;i+=CHUNK){
-      onCheck?.();
-      const slice=uniqueIds.slice(i,i+CHUNK);
-      const ph=slice.map(()=>'?').join(',');
-      const stmt=db.prepare(
-        `SELECT DISTINCT request_id FROM source_rows WHERE account != ? AND account != ? AND request_id IN (${ph})`
-      );
-      for(const row of stmt.all(scope,localScope,...slice)){
-        foreign.add(row.request_id);
-      }
-    }
-  }finally{
-    db.close();
+  if(!directory||!scope||!Array.isArray(requestIds)||!requestIds.length)return foreign;
+  const {ownAccount,foreignAuth,inLocal}=await classifyRequestOwnership({
+    directory,
+    scope,
+    localScope,
+    requestIds,
+    timeZone,
+    readRecord,
+    dirtyFiles,
+    onCheck,
+    yieldEveryMs,
+    busyTimeoutMs,
+  });
+  for(const id of foreignAuth)foreign.add(id);
+  if(scope!==localScope){
+    for(const id of inLocal)if(!ownAccount.has(id))foreign.add(id);
   }
   return foreign;
 }
@@ -688,6 +766,8 @@ export async function syncAndSummarizeIndex({
   busyTimeoutMs=yieldEveryMs>0?250:5000,
 }){
   const allBuckets=scope==='all';
+  const isAuthSingle=!allBuckets&&(!localScope||scope!==localScope);
+  const scanAllBuckets=allBuckets||isAuthSingle;
   const specs=Array.isArray(quotaWindowSpecs)?quotaWindowSpecs:[];
   const groupInfos=Array.isArray(quotaGroups)?quotaGroups:[];
   const resolveDay=createDateKeyResolver(timeZone);
@@ -696,7 +776,7 @@ export async function syncAndSummarizeIndex({
   const hoursFrom=resolveDay(now-HOUR_DAYS*86400000);
 
   onCheck?.();
-  const bucketEntries=await discoverBuckets(directory,scope,buckets);
+  const bucketEntries=await discoverBuckets(directory,scanAllBuckets?'all':scope,buckets);
   onCheck?.();
 
   // Build active source file list across scanned buckets.
@@ -714,15 +794,15 @@ export async function syncAndSummarizeIndex({
 
   // Avoid creating an index DB on disk for empty/nonexistent directories.
   if(activeMap.size===0&&!(await indexExists(directory))){
-    return emptySummary({allBuckets,scope,timeZone,today,hoursFrom,now,source,hasSpecs:specs.length>0});
+    return emptySummary({allBuckets,scope,localScope,timeZone,today,hoursFrom,now,source,hasSpecs:specs.length>0});
   }
 
   const db=await openIndexDb(directory,timeZone,{busyTimeoutMs});
   try{
     await syncActiveFilesIntoDb(db,{
       activeMap,
-      allBuckets,
-      accountsFilter:allBuckets?null:[scope],
+      allBuckets:scanAllBuckets,
+      accountsFilter:scanAllBuckets?null:[scope],
       resolveDay,
       resolveHour,
       readRecord,
@@ -738,7 +818,7 @@ export async function syncAndSummarizeIndex({
     }
 
     const cachedAggRow=db.prepare('SELECT payload FROM scope_summary_cache WHERE scope=? AND time_zone=? AND hours_from=?').get(scope,timeZone,hoursFrom);
-    let days,models,unknownTokens,unknownRequests,partialRequests,totalRequests,unreadable,accountsCount,effectiveHoursFrom;
+    let days,models,unknownTokens,unknownRequests,partialRequests,totalRequests,unreadable,accountsCount,unattributedRequests,effectiveHoursFrom;
     if(cachedAggRow){
       const parsed=JSON.parse(cachedAggRow.payload);
       days=parsed.days;
@@ -750,34 +830,30 @@ export async function syncAndSummarizeIndex({
       unreadable=parsed.unreadable;
       accountsCount=parsed.accountsCount;
       effectiveHoursFrom=parsed.hoursFrom||hoursFrom;
+      unattributedRequests=parsed.unattributedRequests;
     }else{
-      // Single-pass deduplicated aggregation in SQLite (O(1) memory in V8):
-      // emits hourly granularity only for days >= hoursFrom (120-day window) and daily granularity for older days.
-      const aggSql=allBuckets
-        ? `WITH winners AS (
+      const hasOtherAuth=isAuthSingle
+        ? Boolean(db.prepare('SELECT 1 FROM source_files WHERE unreadable=0 AND account!=? AND account!=? AND (row_count>0 OR is_sqlite=1) LIMIT 1').get(scope,localScope))
+        : false;
+      const hasLocalBucket=isAuthSingle&&Boolean(localScope)
+        ? Boolean(db.prepare('SELECT 1 FROM source_files WHERE unreadable=0 AND account=? AND (row_count>0 OR is_sqlite=1) LIMIT 1').get(localScope))
+        : false;
+
+      // Aggregate deduplicated rows in SQLite (O(1) memory in V8).
+      // For an authenticated account, exclude cross-account duplicate request_ids
+      // (e.g. from pre-v0.9.16 backfills) so ambiguous history is never falsely
+      // attributed to multiple accounts while remaining preserved in all-local.
+      const scopeClause=allBuckets?'':'WHERE s.account = ?';
+      const conflictClause=hasOtherAuth?`AND NOT EXISTS (
+               SELECT 1 FROM source_rows f
+               WHERE f.request_id = s.request_id AND f.account != s.account AND f.account != ?
+             )`:'';
+      const aggSql=`WITH winners AS (
              SELECT request_id, day, hour, model, uncached, cache_read, cache_write, output, total, partial,
                     ROW_NUMBER() OVER (PARTITION BY request_id ORDER BY total DESC, source_id ASC) AS rn
-             FROM source_rows
-           )
-           SELECT day,
-                  CASE WHEN day IS NOT NULL AND day >= ? THEN hour ELSE NULL END AS h,
-                  model,
-                  SUM(uncached) AS uncached,
-                  SUM(cache_read) AS cacheRead,
-                  SUM(cache_write) AS cacheWrite,
-                  SUM(output) AS output,
-                  SUM(total) AS total,
-                  COUNT(*) AS requests,
-                  SUM(partial) AS partialRequests
-           FROM winners
-           WHERE rn = 1
-           GROUP BY day, h, model
-           ORDER BY day, model, h`
-        : `WITH winners AS (
-             SELECT request_id, day, hour, model, uncached, cache_read, cache_write, output, total, partial,
-                    ROW_NUMBER() OVER (PARTITION BY request_id ORDER BY total DESC, source_id ASC) AS rn
-             FROM source_rows
-             WHERE account = ?
+             FROM source_rows s
+             ${scopeClause}
+             ${conflictClause}
            )
            SELECT day,
                   CASE WHEN day IS NOT NULL AND day >= ? THEN hour ELSE NULL END AS h,
@@ -793,9 +869,9 @@ export async function syncAndSummarizeIndex({
            WHERE rn = 1
            GROUP BY day, h, model
            ORDER BY day, model, h`;
-
-      const aggStmt=db.prepare(aggSql);
-      const iter=allBuckets?aggStmt.iterate(hoursFrom):aggStmt.iterate(scope,hoursFrom);
+      const scopeArgs=allBuckets?[]:[scope];
+      if(hasOtherAuth)scopeArgs.push(localScope);
+      const iter=db.prepare(aggSql).iterate(...scopeArgs,hoursFrom);
 
       days=[];
       const groupedHours=new Map();
@@ -886,7 +962,35 @@ export async function syncAndSummarizeIndex({
         ? db.prepare('SELECT COUNT(DISTINCT account) AS n FROM source_files WHERE unreadable=0 AND account!=? AND (row_count>0 OR is_sqlite=1)').get(localScope).n
         : undefined;
 
-      const payload=JSON.stringify({days,models,unknownTokens,unknownRequests,partialRequests,totalRequests,unreadable,accountsCount,hoursFrom:effectiveHoursFrom});
+      if(isAuthSingle){
+        const localOnly=hasLocalBucket
+          ? db.prepare(`
+              SELECT COUNT(DISTINCT s.request_id) AS n
+              FROM source_rows s
+              WHERE s.account = ?
+                AND NOT EXISTS (
+                  SELECT 1 FROM source_rows o
+                  WHERE o.request_id = s.request_id AND o.account != ?
+                )
+            `).get(localScope,localScope).n
+          : 0;
+        const conflicted=hasOtherAuth
+          ? db.prepare(`
+              SELECT COUNT(DISTINCT s.request_id) AS n
+              FROM source_rows s
+              WHERE s.account = ?
+                AND EXISTS (
+                  SELECT 1 FROM source_rows f
+                  WHERE f.request_id = s.request_id
+                    AND f.account != ?
+                    AND f.account != ?
+                )
+            `).get(scope,scope,localScope).n
+          : 0;
+        unattributedRequests=localOnly+conflicted;
+      }
+
+      const payload=JSON.stringify({days,models,unknownTokens,unknownRequests,partialRequests,totalRequests,unreadable,accountsCount,unattributedRequests,hoursFrom:effectiveHoursFrom});
       if(Buffer.byteLength(payload)<=RESULT_BUDGET_BYTES+HOURS_BUDGET){
         db.exec('BEGIN IMMEDIATE');
         try{
@@ -911,28 +1015,33 @@ export async function syncAndSummarizeIndex({
         }
         if(Number.isFinite(minStart)&&Number.isFinite(maxEnd)){
           const modelAliases=pricing.buildShortAliases(models);
-          const winStmt=allBuckets
-            ? db.prepare(`
-                WITH winners AS (
-                  SELECT s.request_id, s.at, s.day, s.model, s.uncached, s.cache_read, s.cache_write, s.output, s.total,
-                         ROW_NUMBER() OVER (PARTITION BY s.request_id ORDER BY s.total DESC, s.source_id ASC) AS rn
-                  FROM source_rows s
-                  WHERE s.request_id IN (
-                    SELECT DISTINCT r.request_id
-                    FROM source_rows r
-                    WHERE r.at IS NOT NULL AND r.at >= ? AND r.at <= ?
-                      AND EXISTS (
-                        SELECT 1 FROM source_rows q
-                        WHERE q.account = ? AND q.request_id = r.request_id
+          const quotaHasOtherAuth=Boolean(db.prepare('SELECT 1 FROM source_files WHERE unreadable=0 AND account!=? AND account!=? AND (row_count>0 OR is_sqlite=1) LIMIT 1').get(quotaAccount,localScope));
+          const activeQuotaScope=allBuckets||scope===quotaAccount;
+          const winStmt=activeQuotaScope
+            ? (quotaHasOtherAuth
+              ? db.prepare(`
+                  WITH winners AS (
+                    SELECT s.request_id, s.at, s.day, s.model, s.uncached, s.cache_read, s.cache_write, s.output, s.total,
+                           ROW_NUMBER() OVER (PARTITION BY s.request_id ORDER BY s.total DESC, s.source_id ASC) AS rn
+                    FROM source_rows s
+                    WHERE s.account = ?
+                      AND s.request_id IN (
+                        SELECT DISTINCT request_id
+                        FROM source_rows
+                        WHERE account = ? AND at IS NOT NULL AND at >= ? AND at <= ?
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM source_rows f
+                        WHERE f.request_id = s.request_id
+                          AND f.account != ?
+                          AND f.account != ?
                       )
                   )
-                )
-                SELECT at, day, model, uncached, cache_read, cache_write, output, total
-                FROM winners
-                WHERE rn = 1 AND at IS NOT NULL AND at >= ? AND at <= ?
-              `)
-            : (scope===quotaAccount
-              ? db.prepare(`
+                  SELECT at, day, model, uncached, cache_read, cache_write, output, total
+                  FROM winners
+                  WHERE rn = 1 AND at IS NOT NULL AND at >= ? AND at <= ?
+                `)
+              : db.prepare(`
                   WITH winners AS (
                     SELECT s.request_id, s.at, s.day, s.model, s.uncached, s.cache_read, s.cache_write, s.output, s.total,
                            ROW_NUMBER() OVER (PARTITION BY s.request_id ORDER BY s.total DESC, s.source_id ASC) AS rn
@@ -947,13 +1056,13 @@ export async function syncAndSummarizeIndex({
                   SELECT at, day, model, uncached, cache_read, cache_write, output, total
                   FROM winners
                   WHERE rn = 1 AND at IS NOT NULL AND at >= ? AND at <= ?
-                `)
-              : null);
+                `))
+            : null;
 
           if(winStmt){
-            const winIter=allBuckets
-              ? winStmt.iterate(minStart,maxEnd,quotaAccount,minStart,maxEnd)
-              : winStmt.iterate(scope,scope,minStart,maxEnd,minStart,maxEnd);
+            const winIter=quotaHasOtherAuth
+              ? winStmt.iterate(quotaAccount,quotaAccount,minStart,maxEnd,quotaAccount,localScope,minStart,maxEnd)
+              : winStmt.iterate(quotaAccount,quotaAccount,minStart,maxEnd,minStart,maxEnd);
             for(const r of winIter){
               onCheck?.();
               const gid=classifyQuotaGroupId(groupInfos,r.model);
@@ -1008,7 +1117,7 @@ export async function syncAndSummarizeIndex({
       firstDate:days[0]?.date||null,
       updatedAt:new Date(now).toISOString(),
       source,
-      ...(allBuckets?{accountsCount}:{}),
+      ...(allBuckets?{accountsCount}:(isAuthSingle?{unattributedRequests:unattributedRequests??0}:{})),
       ...(specs.length?{quotaWindowCounts}:{}),
     };
   }finally{

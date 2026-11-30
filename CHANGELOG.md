@@ -2,6 +2,11 @@
 
 ## 0.9.20 — 2026-11-27
 
+Updated 2026-11-30 with upstream #29.
+
+- Default the usage dashboard to **Current account** when no scope has been saved. Unowned history goes to **All local**. Requests duplicated across signed-in accounts count once there and are excluded from individual totals, hourly charts and quota windows. The account footer shows how many unattributed requests can be found in All local.
+- Desktop and IDE recheck the account on scope changes and discard the previous account’s cached views. Live and background collection share ownership checks. The SQLite index rebuilds as `3-hours-v1` and keeps the latest 120 days of hourly detail within the 1.5 MiB budget.
+- Fix false mid-cycle quota resets from small API fluctuations (upstream #29). A drop in reported usage of more than three percentage points requires a confirming reading. The estimator repairs older calibration samples when the recorded costs rule out a top-up and smooths the USD-to-token rate while post-reset samples are sparse.
 - Fix weekly quota estimates after a reset or when switching between local and account views (upstream #26). Convert the estimated full USD amount to tokens at the active window’s rate, using post-reset samples when available. The overview uses the same token estimate as the strip and refreshes when estimated cost or quota usage changes. The dashboard continues to show USD and CNY.
 - Recognize the standalone macOS IDE when its executable is named `Electron` or `Antigravity IDE` (upstream #28). Discovery and launch checks support paths containing spaces and distinguish the IDE from helpers and other Electron apps.
 

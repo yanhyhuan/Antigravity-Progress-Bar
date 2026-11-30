@@ -4,7 +4,7 @@ import {mkdtemp,rm,mkdir,writeFile,readFile,readdir,stat} from 'node:fs/promises
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
-import {UsageLedger,DesktopUsage} from '../usage.mjs';
+import {UsageLedger,DesktopUsage,LOCAL_SCOPE} from '../usage.mjs';
 
 const account='a'.repeat(64),hash=value=>createHash('sha256').update(String(value)).digest('hex');
 const id=n=>`${String(n).padStart(8,'0')}-1111-1111-1111-111111111111`;
@@ -20,7 +20,7 @@ test('a thousand-history import saves checkpoint once per slice rather than once
  ledger.saveBackfillState=async(scope,host,entries,...options)=>{writes++;bytes+=Buffer.byteLength(JSON.stringify(entries));return saved(scope,host,entries,...options);};
  const store={identity:account,epoch:1,listConversations:async()=>Array.from({length:1000},(_,n)=>({id:id(n),status:'DONE',modifiedAt:'2026-10-29T00:00:00Z'})),client:{trajectory:async()=>raw()}};
  const usage=new DesktopUsage(store,ledger,{host:'app',sliceMs:Infinity,maxPassMs:Infinity,maxCandidatesPerSlice:25,continueDelay:0,discoverLocal:async()=>({conversations:[],errors:0})});t.after(()=>usage.dispose());
- await usage.sync(true);await settle(usage);assert.equal(writes,40);assert.ok(bytes<8*1024*1024,`Checkpoint writes amplified to ${bytes} bytes`);assert.equal(Object.keys(await ledger.backfillState(account,'app')).length,1000);
+ await usage.sync(true);await settle(usage);assert.equal(writes,40);assert.ok(bytes<8*1024*1024,`Checkpoint writes amplified to ${bytes} bytes`);assert.equal(Object.keys(await ledger.backfillState(LOCAL_SCOPE,'app')).length,1000);
 });
 
 test('checkpoint writes cap entries, strip unknown fields and retain active and retry checkpoints',async t=>{
@@ -37,13 +37,13 @@ test('bounded legacy checkpoint files retain useful entries during schema-compat
 });
 
 test('oversized legacy checkpoints stay recoverable while bounded rebuilding reports partial',async t=>{
- const ledger=await fixture(t),directory=join(ledger.directory,account),file=join(directory,'backfill-v1.json');
- await mkdir(directory,{recursive:true});const original=JSON.stringify({schema:1,account,host:'app',entries:{[hash('old')]:row()},legacyPadding:'x'.repeat(8*1024*1024)});await writeFile(file,original);
- const state=await ledger.backfillState(account,'app');assert.equal(state.checkpointPartial,true);assert.equal(state.checkpointRecovery,'oversized');assert.equal((await stat(file)).size,Buffer.byteLength(original),'Reading a large checkpoint does not alter it');
+ const ledger=await fixture(t),directory=join(ledger.directory,LOCAL_SCOPE),file=join(directory,'backfill-v1.json');
+ await mkdir(directory,{recursive:true});const original=JSON.stringify({schema:1,account:LOCAL_SCOPE,host:'app',entries:{[hash('old')]:row()},legacyPadding:'x'.repeat(8*1024*1024)});await writeFile(file,original);
+ const state=await ledger.backfillState(LOCAL_SCOPE,'app');assert.equal(state.checkpointPartial,true);assert.equal(state.checkpointRecovery,'oversized');assert.equal((await stat(file)).size,Buffer.byteLength(original),'Reading a large checkpoint does not alter it');
  const store={identity:account,epoch:1,listConversations:async()=>[{id:id(1),status:'DONE',modifiedAt:'2026-10-29T00:00:00Z'}],client:{trajectory:async()=>raw()}};
  const usage=new DesktopUsage(store,ledger,{host:'app',discoverLocal:async()=>({conversations:[],errors:0})});t.after(()=>usage.dispose());await usage.sync(true);
  assert.equal(usage.status,'partial','The migration cannot claim it read the oversized legacy checkpoints');
- const names=await readdir(directory),backups=names.filter(name=>/^backfill-v1\.oversized-.*\.json$/.test(name));assert.equal(backups.length,1);assert.equal(await readFile(join(directory,backups[0]),'utf8'),original);assert.ok((await stat(file)).size<8*1024*1024);assert.equal((await ledger.summary(account)).totalTokens,10);
+ const names=await readdir(directory),backups=names.filter(name=>/^backfill-v1\.oversized-.*\.json$/.test(name));assert.equal(backups.length,1);assert.equal(await readFile(join(directory,backups[0]),'utf8'),original);assert.ok((await stat(file)).size<8*1024*1024);assert.equal((await ledger.summary('all')).totalTokens,10);assert.equal((await ledger.summary(account)).totalTokens,0);
  await usage.sync(true);assert.equal((await readdir(directory)).filter(name=>/^backfill-v1\.oversized-.*\.json$/.test(name)).length,1,'A rebuilt bounded checkpoint is not backed up on every pass');assert.equal(usage.status,'ready');
 });
 
@@ -72,8 +72,8 @@ test('revocation after writing a temporary file prevents publishing usage and ch
 test('signature-less retry backoff survives collector restart and resets for a changed revision',async t=>{
  const ledger=await fixture(t);let clock=100000,calls=0,modifiedAt='2026-10-29T00:00:00Z';const store={identity:account,epoch:1,listConversations:async()=>[{id:id(1),status:'DONE',modifiedAt}],client:{trajectory:async()=>{calls++;throw Error('unavailable');}}};
  const options={host:'app',now:()=>clock,discoverLocal:async()=>({conversations:[],errors:0})};const first=new DesktopUsage(store,ledger,options);t.after(()=>first.dispose());await first.sync();first.dispose();clock+=30001;
- const restarted=new DesktopUsage(store,new UsageLedger(ledger.directory),options);t.after(()=>restarted.dispose());await restarted.sync();const entry=Object.values(await restarted.ledger.backfillState(account,'app'))[0];assert.equal(calls,2);assert.equal(entry.failures,2);assert.equal(entry.retryAt,clock+60000);assert.equal(restarted.confirmedMissingConversations,1);
- modifiedAt='2026-10-29T00:00:01Z';await restarted.sync();const changed=Object.values(await restarted.ledger.backfillState(account,'app'))[0];assert.equal(changed.failures,1);assert.equal(changed.retryAt,clock+30000);
+ const restarted=new DesktopUsage(store,new UsageLedger(ledger.directory),options);t.after(()=>restarted.dispose());await restarted.sync();const entry=Object.values(await restarted.ledger.backfillState(LOCAL_SCOPE,'app'))[0];assert.equal(calls,2);assert.equal(entry.failures,2);assert.equal(entry.retryAt,clock+60000);assert.equal(restarted.confirmedMissingConversations,1);
+ modifiedAt='2026-10-29T00:00:01Z';await restarted.sync();const changed=Object.values(await restarted.ledger.backfillState(LOCAL_SCOPE,'app'))[0];assert.equal(changed.failures,1);assert.equal(changed.retryAt,clock+30000);
 });
 
 test('a collector without a journal keeps same-revision failures in memory',async t=>{

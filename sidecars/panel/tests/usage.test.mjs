@@ -5,8 +5,8 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
-import {UsageLedger,DesktopUsage,usageRecords,dateKey} from '../usage.mjs';
-import {INDEX_FILENAME} from '../usage-index.mjs';
+import {UsageLedger,DesktopUsage,LOCAL_SCOPE,usageRecords,dateKey} from '../usage.mjs';
+import {INDEX_FILENAME,classifyRequestOwnership} from '../usage-index.mjs';
 import {MetricsStore} from '../store.mjs';
 const scope=s=>createHash('sha256').update(s).digest('hex'),account=scope('account A');
 const id='11111111-1111-1111-1111-111111111111',other='22222222-2222-2222-2222-222222222222';
@@ -43,10 +43,14 @@ test('weekly/monthly buckets use the configured calendar, unreadable records are
 });
 test('backfill refreshes changed trajectories and isolates an account change in flight',async t=>{
  const ledger=await fixture(t);let calls=0,release;const store={identity:account,epoch:1,listConversations:async()=>[{id,modifiedAt:'one',status:'DONE'}],client:{trajectory:async()=>{calls++;return raw();}}};
- const tracker=new DesktopUsage(store,ledger);await tracker.sync();await tracker.sync();assert.equal(calls,1);assert.equal((await tracker.snapshot()).totalTokens,1100);
+ const tracker=new DesktopUsage(store,ledger);await tracker.sync();await tracker.sync();assert.equal(calls,1);
+ assert.equal((await tracker.snapshot({scope:'local'})).totalTokens,1100);
+ assert.equal((await tracker.snapshot({scope:'account'})).totalTokens,0);
+ assert.equal((await tracker.snapshot({scope:'account'})).unattributedRequests,1);
  store.listConversations=async()=>[{id:other,modifiedAt:'two',status:'DONE'}];store.client.trajectory=()=>new Promise(r=>{release=r;});
- const pending=tracker.sync();await new Promise(r=>setImmediate(r));store.identity=scope('B');store.epoch++;release(raw());await pending;
+ const pending=tracker.sync();await new Promise(r=>setImmediate(r));store.identity=scope('B');store.epoch++;release(raw({usage:{responseId:'in-flight-2'}}));await pending;
  assert.equal((await ledger.summary(store.identity)).totalTokens,0);
+ assert.equal((await ledger.summary('all')).totalTokens,1100);
 });
 test('MetricsStore forwards authenticated raw records and preserves live speed on ledger failure',async()=>{
  const history={load:async()=>null,save:async()=>null};let scopeSeen=null;
@@ -58,19 +62,22 @@ test('MetricsStore forwards authenticated raw records and preserves live speed o
 test('IDE usage keeps a separate ledger and source across collector restarts',async t=>{
  const desktop=await fixture(t),ide=new UsageLedger(join(desktop.directory,'ide'),{source:'ide-local'});
  const store={identity:account,epoch:1,listConversations:async()=>[{id,modifiedAt:'one',status:'DONE'}],client:{trajectory:async()=>raw()}};
- const tracker=new DesktopUsage(store,ide);await tracker.sync();assert.equal((await tracker.snapshot()).source,'ide-local');assert.equal((await tracker.snapshot()).totalTokens,1100);
- assert.equal((await desktop.summary(account)).totalTokens,0);
- const restarted=new DesktopUsage(store,new UsageLedger(ide.directory,{source:'ide-local'}));await restarted.sync();assert.equal((await restarted.snapshot()).totalTokens,1100);assert.equal((await restarted.snapshot()).requests,1);
+ const tracker=new DesktopUsage(store,ide);await tracker.sync();assert.equal((await tracker.snapshot({scope:'local'})).source,'ide-local');assert.equal((await tracker.snapshot({scope:'local'})).totalTokens,1100);
+ assert.equal((await desktop.summary('all')).totalTokens,0);
+ const restarted=new DesktopUsage(store,new UsageLedger(ide.directory,{source:'ide-local'}));await restarted.sync();assert.equal((await restarted.snapshot({scope:'local'})).totalTokens,1100);assert.equal((await restarted.snapshot({scope:'local'})).requests,1);
 });
-test('all-local scope aggregates across accounts + unauthenticated sessions and computes active quota-window reference',async t=>{
-  const ledger=await fixture(t),acctB=scope('account B'),cid3='33333333-3333-3333-3333-333333333333';
+test('all-local scope aggregates across accounts + unauthenticated sessions, reconciles legacy duplicates, and computes active quota-window reference',async t=>{
+  const ledger=await fixture(t),acctB=scope('account B'),cid3='33333333-3333-3333-3333-333333333333',cidDup='77777777-7777-7777-7777-777777777777';
   const now=Date.parse('2026-10-11T08:00:00Z');
   const fiveReset=new Date(now+2*3600000).toISOString();
   const weekReset=new Date(now+3*86400000).toISOString();
   await ledger.ingest(account,id,raw({model:'Gemini 3.8 Pro',start:'2026-10-11T06:00:00Z',usage:{responseId:'a-1',inputTokens:'100',cacheReadTokens:'900',cacheWriteTokens:'0',outputTokens:'100'}}));
   await ledger.ingest(account,other,raw({model:'Gemini 3.8 Pro',start:'2026-10-01T00:00:00Z',usage:{responseId:'a-old',inputTokens:'500',cacheReadTokens:'0',cacheWriteTokens:'0',outputTokens:'500'}}));
   await ledger.ingest(acctB,cid3,raw({model:'Claude Sonnet 4.5',start:'2026-10-11T07:00:00Z',usage:{responseId:'b-1',inputTokens:'200',cacheReadTokens:'1800',cacheWriteTokens:'0',outputTokens:'200'}}));
-  await ledger.ingest(acctB,other,raw({model:'Gemini 3.8 Pro',start:'2026-10-11T06:00:00Z',usage:{responseId:'a-1',inputTokens:'100',cacheReadTokens:'900',cacheWriteTokens:'0',outputTokens:'100'}}));
+  // Legacy pre-v0.9.16 cross-account duplicate present in both account A and account B:
+  // all-local counts it once; neither individual account nor quotaWindows may claim it.
+  await ledger.ingest(account,cidDup,raw({model:'Gemini 3.8 Pro',start:'2026-10-11T06:30:00Z',usage:{responseId:'dup-legacy',inputTokens:'150',cacheReadTokens:'50',cacheWriteTokens:'0',outputTokens:'50'}}));
+  await ledger.ingest(acctB,cidDup,raw({model:'Gemini 3.8 Pro',start:'2026-10-11T06:30:00Z',usage:{responseId:'dup-legacy',inputTokens:'150',cacheReadTokens:'50',cacheWriteTokens:'0',outputTokens:'50'}}));
   const groups=[
     {id:'gemini',name:'Gemini',windows:{'5h':{available:true,remaining:0.8,resetAt:fiveReset},weekly:{available:true,remaining:0.98,resetAt:weekReset}}},
     {id:'3p',name:'Claude / GPT',windows:{'5h':{available:true,remaining:0.5,resetAt:fiveReset},weekly:{available:true,remaining:0.5,resetAt:weekReset}}},
@@ -79,15 +86,15 @@ test('all-local scope aggregates across accounts + unauthenticated sessions and 
   const tracker=new DesktopUsage(store,ledger);t.after(()=>tracker.dispose());
   const localSnap=await tracker.snapshot({sync:false,scope:'local',groups});
   assert.equal(localSnap.scope,'local');assert.equal(localSnap.accountKey,'all-local');assert.equal(localSnap.accountsCount,2);
-  assert.equal(localSnap.requests,3);
-  assert.equal(localSnap.totalTokens,1100+1000+2200);
+  assert.equal(localSnap.requests,4);
+  assert.equal(localSnap.totalTokens,1100+1000+2200+250);
   assert.equal(localSnap.quotaWindows['gemini:5h'].observedTokens,1100);
   assert.equal(localSnap.quotaWindows['gemini:5h'].estimatedFullTokens,5500);
   assert.equal(localSnap.quotaWindows['gemini:weekly'].observedTokens,1100);
   assert.equal(localSnap.quotaWindows['gemini:weekly'].estimatedFullTokens,null);
   assert.equal(localSnap.quotaWindows['3p:5h'],undefined);
   const acctSnap=await tracker.snapshot({sync:false,scope:'account',groups});
-  assert.equal(acctSnap.scope,'account');assert.equal(acctSnap.totalTokens,2100);assert.equal(acctSnap.quotaWindows['gemini:5h'].observedTokens,1100);
+  assert.equal(acctSnap.scope,'account');assert.equal(acctSnap.totalTokens,2100);assert.equal(acctSnap.unattributedRequests,1);assert.equal(acctSnap.quotaWindows['gemini:5h'].observedTokens,1100);
   store.identity=null;store.epoch++;
   await ledger.ingest(scope('ag-pulse:local-unauthenticated'),cid3,raw({model:'Gemini 3.8 Flash',start:'2026-10-11T07:30:00Z',usage:{responseId:'unauth-1',inputTokens:'300',cacheReadTokens:'0',cacheWriteTokens:'0',outputTokens:'100'}}));
   tracker.ingestLive(scope('ag-pulse:local-unauthenticated'),id,raw({usage:{responseId:'live-unauth',inputTokens:'50',cacheReadTokens:'0',cacheWriteTokens:'0',outputTokens:'50'}}));
@@ -95,7 +102,7 @@ test('all-local scope aggregates across accounts + unauthenticated sessions and 
   while(tracker.liveStates.size>0||ledger.usageWrites.size>0){if(Date.now()>liveDeadline)throw Error('live ingest did not settle');await new Promise(r=>setTimeout(r,10));}
   await ledger.queue;
   const unauthLocal=await tracker.snapshot({sync:false,scope:'local',groups});
-  assert.equal(unauthLocal.accountAvailable,false);assert.equal(unauthLocal.accountsCount,2);assert.equal(unauthLocal.totalTokens,1100+1000+2200+400+100);
+  assert.equal(unauthLocal.accountAvailable,false);assert.equal(unauthLocal.accountsCount,2);assert.equal(unauthLocal.totalTokens,1100+1000+2200+250+400+100);
   const unauthAcct=await tracker.snapshot({sync:false,scope:'account',groups});
   assert.equal(unauthAcct.accountAvailable,false);assert.equal(unauthAcct.totalTokens,0);
 });
@@ -320,11 +327,12 @@ test('quota window summary accumulates exact per-request USD cost and estimates 
   assert.equal(win.estimatedFullTokens,115_000_000);
 });
 
-test('multi-account backfill and live viewing isolate request_ids already owned by another authenticated account',async t=>{
+test('multi-account backfill and live viewing isolate request_ids already owned by another authenticated account or unattributed local history',async t=>{
   const ledger=await fixture(t);
   const acctA=scope('account-A'),acctB=scope('account-B'),unauth=scope('ag-pulse:local-unauthenticated');
   const cidB='44444444-4444-4444-4444-444444444444';
   const cidU='55555555-5555-5555-5555-555555555555';
+  const cidHist='88888888-8888-8888-8888-888888888888';
   const makeMultiRaw=resps=>({
     trajectory:{
       cascadeId:cidB,
@@ -339,7 +347,12 @@ test('multi-account backfill and live viewing isolate request_ids already owned 
       })),
     },
   });
-  // Account B produces cidB with requests b-1 and b-2.
+  const settleLive=async tracker=>{
+    const deadline=Date.now()+10000;
+    while(tracker.liveStates.size>0||ledger.usageWrites.size>0){if(Date.now()>deadline)throw Error('live ingest did not settle');await new Promise(r=>setTimeout(r,10));}
+    await ledger.queue;
+  };
+  // Account B produces cidB live with requests b-1 and b-2.
   const store={
     identity:acctB,epoch:1,
     listConversations:async()=>[{id:cidB,modifiedAt:'v1',status:'DONE'}],
@@ -347,31 +360,32 @@ test('multi-account backfill and live viewing isolate request_ids already owned 
   };
   const tracker=new DesktopUsage(store,ledger,{host:'app',discoverLocal:async()=>({conversations:[],errors:0})});
   t.after(()=>tracker.dispose());
-  await tracker.sync(true);
+  tracker.ingestLive(acctB,cidB,makeMultiRaw(['b-1','b-2']));
+  await settleLive(tracker);
   assert.equal((await ledger.summary(acctB)).requests,2);
 
   // Also seed an unauthenticated LOCAL_SCOPE request u-1 in cidU.
   await ledger.ingest(unauth,cidU,makeMultiRaw(['u-1']));
 
-  // User switches to Account A. Local disk still has cidB (from B) and cidU (from unauth).
+  // User switches to Account A. Local disk has cidB (from B), cidU (from unauth), and unrecorded historical cidHist (h-1).
   store.identity=acctA;store.epoch++;
-  store.listConversations=async()=>[{id:cidB,modifiedAt:'v1',status:'DONE'},{id:cidU,modifiedAt:'v1',status:'DONE'}];
-  store.client.trajectory=async cid=>cid===cidB?makeMultiRaw(['b-1','b-2']):makeMultiRaw(['u-1']);
+  store.listConversations=async()=>[{id:cidB,modifiedAt:'v1',status:'DONE'},{id:cidU,modifiedAt:'v1',status:'DONE'},{id:cidHist,modifiedAt:'v1',status:'DONE'}];
+  store.client.trajectory=async cid=>cid===cidB?makeMultiRaw(['b-1','b-2']):cid===cidU?makeMultiRaw(['u-1']):makeMultiRaw(['h-1']);
   await tracker.sync(true);
-  // Account A MUST NOT steal b-1 / b-2 from Account B, but CAN claim unauthenticated u-1.
+  // Account A MUST NOT steal b-1/b-2 from Account B, u-1 from LOCAL_SCOPE, or unowned historical h-1.
   const snapA1=await ledger.summary(acctA);
-  assert.equal(snapA1.requests,1,'Account A should claim only unauthenticated u-1, not Account B requests');
-  assert.equal(snapA1.totalTokens,1100);
+  assert.equal(snapA1.requests,0,'Backfill must not attribute foreign or unowned history to Account A');
+  assert.equal(snapA1.unattributedRequests,2,'u-1 and h-1 are reported as unattributed local history');
+  assert.equal((await ledger.summary('all')).requests,4,'all-local preserves b-1, b-2, u-1, and backfilled h-1');
 
-  // Viewing Account B's chat via ingestLive while signed in as Account A must also skip b-1 / b-2,
-  // while a brand-new turn a-3 sent by Account A in the same chat IS attributed to Account A.
+  // Viewing cidU (already in LOCAL_SCOPE) via ingestLive while signed in as Account A must NOT steal u-1,
+  // while viewing cidB with a brand-new turn a-3 sent by Account A attributes ONLY a-3 to Account A.
+  tracker.ingestLive(acctA,cidU,makeMultiRaw(['u-1']));
   tracker.ingestLive(acctA,cidB,makeMultiRaw(['b-1','b-2','a-3']));
-  const deadline=Date.now()+10000;
-  while(tracker.liveStates.size>0||ledger.usageWrites.size>0){if(Date.now()>deadline)throw Error('live ingest did not settle');await new Promise(r=>setTimeout(r,10));}
-  await ledger.queue;
+  await settleLive(tracker);
   const snapA2=await ledger.summary(acctA);
-  assert.equal(snapA2.requests,2,'Account A now owns u-1 + new turn a-3, still excluding b-1/b-2');
-  assert.equal(snapA2.totalTokens,2200);
+  assert.equal(snapA2.requests,1,'Account A now owns only its new turn a-3, excluding b-1/b-2/u-1/h-1');
+  assert.equal(snapA2.totalTokens,1100);
   const snapB=await ledger.summary(acctB);
   assert.equal(snapB.requests,2,'Account B retains its original b-1 and b-2 untouched');
 });
@@ -439,4 +453,203 @@ test('weekly estimatedFullTokens uses active window rate after global reset and 
   assert.equal(winLocal.observedTokens,winAcct.observedTokens);
   assert.equal(winLocal.estimatedFullUsd,winAcct.estimatedFullUsd);
   assert.equal(winLocal.estimatedFullTokens,winAcct.estimatedFullTokens);
+});
+
+test('liveAttributionGraceMs routes pre-existing unowned history to LOCAL_SCOPE while attributing live turns and account switches accurately',async t=>{
+  const ledger=await fixture(t);
+  const acctA=scope('live-grace-A'),acctB=scope('live-grace-B'),unauth=scope('ag-pulse:local-unauthenticated');
+  const cidOld='99999999-1111-1111-1111-111111111111',cidSwitch='aaaaaaaa-1111-1111-1111-111111111111';
+  let clock=Date.parse('2026-11-28T12:00:00Z');
+  const makeTimedRaw=(cid,items)=>({
+    trajectory:{
+      cascadeId:cid,
+      steps:items.map(({at})=>({type:'CORTEX_STEP_TYPE_PLANNER_RESPONSE',metadata:{createdAt:new Date(at).toISOString()}})),
+      generatorMetadata:items.map(({rid,at,output=100},i)=>({
+        stepIndices:[i],
+        chatModel:{
+          modelDisplayName:'Gemini 4 Neon (High)',
+          chatStartMetadata:{createdAt:new Date(at).toISOString()},
+          usage:{apiProvider:'API_PROVIDER_GOOGLE_GEMINI',responseId:rid,inputTokens:'100',cacheReadTokens:'400',cacheWriteTokens:'0',outputTokens:String(output)},
+        },
+      })),
+    },
+  });
+  const settleLive=async tracker=>{
+    const deadline=Date.now()+10000;
+    while(tracker.liveStates.size>0||ledger.usageWrites.size>0){if(Date.now()>deadline)throw Error('live ingest did not settle');await new Promise(r=>setTimeout(r,10));}
+    await ledger.queue;
+  };
+  // Seed an old request already owned by Account A from 3 hours ago.
+  const ownedOldAt=clock-3*3600*1000;
+  await ledger.ingest(acctA,cidOld,makeTimedRaw(cidOld,[{rid:'a-owned-old',at:ownedOldAt,output:100}]));
+
+  const store={identity:acctA,epoch:1,listConversations:async()=>[],client:{}};
+  const tracker=new DesktopUsage(store,ledger,{now:()=>clock,liveAttributionGraceMs:15*60*1000,livePollMs:10});
+  t.after(()=>tracker.dispose());
+
+  // Account A opens cidOld containing:
+  // - a-owned-old (3h ago, updated output=200): already owned by A -> updates in A!
+  // - hist-2h (2h ago, unowned): older than 15m grace -> routes to LOCAL_SCOPE!
+  // - a-live (5m ago, unowned): within 15m grace -> attributes to A!
+  tracker.ingestLive(acctA,cidOld,makeTimedRaw(cidOld,[
+    {rid:'a-owned-old',at:ownedOldAt,output:200},
+    {rid:'hist-2h',at:clock-2*3600*1000,output:100},
+    {rid:'a-live',at:clock-5*60*1000,output:100},
+  ]));
+  await settleLive(tracker);
+  const snapA=await ledger.summary(acctA,clock);
+  assert.equal(snapA.requests,2,'Account A owns updated old row + recent live row, not 2h-old unowned history');
+  assert.equal(snapA.totalTokens,700+600);
+  assert.equal(snapA.unattributedRequests,1);
+  assert.equal((await ledger.summary(unauth,clock)).requests,1);
+
+  // Switch in-process from Account A to Account B at clock + 10m.
+  // Backward grace shrinks to 30s tolerance so an unpolled turn from 2 minutes ago goes to LOCAL_SCOPE, not Account B.
+  clock+=10*60*1000;
+  store.identity=acctB;store.epoch++;
+  tracker.ingestLive(acctB,cidSwitch,makeTimedRaw(cidSwitch,[
+    {rid:'pre-switch-unpolled',at:clock-2*60*1000,output:100},
+    {rid:'b-fresh',at:clock-5*1000,output:100},
+  ]));
+  await settleLive(tracker);
+  const snapB=await ledger.summary(acctB,clock);
+  assert.equal(snapB.requests,1,'Account B claims only post-switch live turn b-fresh');
+  assert.equal(snapB.totalTokens,600);
+  assert.equal(snapB.unattributedRequests,2,'hist-2h + pre-switch-unpolled live in LOCAL_SCOPE');
+  assert.equal((await ledger.summary('all',clock)).requests,5);
+});
+
+for(const previousVersion of ['2','2-hours-v1','3']){
+  test(`index ${previousVersion} rebuilds with hourly buckets and isolates cross-account duplicates in quota windows`,async t=>{
+    const ledger=await fixture(t);
+    const acctA=scope('reconcile-A'),acctB=scope('reconcile-B');
+    const now=Date.parse('2026-11-25T12:00:00Z');
+    const fiveReset=new Date(now+2*3600*1000).toISOString();
+    const groups=[{id:'gemini',name:'Gemini',windows:{'5h':{available:true,remaining:0.8,resetAt:fiveReset}}}];
+
+    await ledger.ingest(acctA,id,raw({model:'Gemini 4 Neon (High)',start:'2026-11-25T11:00:00Z',usage:{responseId:'only-a',inputTokens:'100',cacheReadTokens:'900',cacheWriteTokens:'0',outputTokens:'100'}}));
+    await ledger.ingest(acctA,other,raw({model:'Gemini 4 Neon (High)',start:'2026-11-25T11:10:00Z',usage:{responseId:'legacy-dup',inputTokens:'500',cacheReadTokens:'500',cacheWriteTokens:'0',outputTokens:'500'}}));
+    await ledger.ingest(acctB,other,raw({model:'Gemini 4 Neon (High)',start:'2026-11-25T11:10:00Z',usage:{responseId:'legacy-dup',inputTokens:'500',cacheReadTokens:'500',cacheWriteTokens:'0',outputTokens:'500'}}));
+    await ledger.ingest(acctB,'33333333-3333-3333-3333-333333333333',raw({model:'Gemini 4 Neon (High)',start:'2026-11-25T11:20:00Z',usage:{responseId:'only-b',inputTokens:'200',cacheReadTokens:'800',cacheWriteTokens:'0',outputTokens:'200'}}));
+
+    // Seed the old account cache with the mixed all-local total and recreate the old column layout.
+    await ledger.summary('all',now,{groups,quotaAccount:acctA});
+    const db=new DatabaseSync(join(ledger.directory,INDEX_FILENAME));
+    try{
+      if(previousVersion!=='2-hours-v1'){
+        db.exec('ALTER TABLE source_rows DROP COLUMN hour; ALTER TABLE scope_summary_cache DROP COLUMN hours_from');
+      }
+      db.prepare("UPDATE index_meta SET value=? WHERE key='schema_version'").run(previousVersion);
+      const stale=db.prepare("UPDATE scope_summary_cache SET scope=? WHERE scope='all'").run(acctA);
+      assert.equal(stale.changes,1);
+    }finally{db.close();}
+
+    const freshLedger=new UsageLedger(ledger.directory);
+    t.after(()=>freshLedger.quotaEstimator?.dispose());
+    const sumA=await freshLedger.summary(acctA,now,{groups,quotaAccount:acctA});
+    const sumB=await freshLedger.summary(acctB,now,{groups,quotaAccount:acctB});
+    const sumAllA=await freshLedger.summary('all',now,{groups,quotaAccount:acctA});
+
+    assert.equal(sumA.requests,1,'Account A excludes ambiguous legacy-dup after the index rebuild');
+    assert.equal(sumA.totalTokens,1100);
+    assert.equal(sumA.unattributedRequests,1);
+    assert.equal(sumA.quotaWindows['gemini:5h']?.observedTokens,1100);
+    assert.equal(sumB.requests,1,'Account B also excludes ambiguous legacy-dup');
+    assert.equal(sumB.totalTokens,1200);
+    assert.equal(sumB.unattributedRequests,1);
+    assert.equal(sumB.quotaWindows['gemini:5h']?.observedTokens,1200);
+    assert.equal(sumAllA.requests,3,'All-local preserves only-a, only-b, and deduplicated legacy-dup');
+    assert.equal(sumAllA.totalTokens,1100+1200+1500);
+    assert.equal(sumAllA.quotaWindows['gemini:5h']?.observedTokens,1100,'All-local quotaWindows also excludes ambiguous legacy-dup');
+
+    assert.equal(sumA.days[0].hours[19].requests,1);
+    assert.equal(sumB.days[0].hours[19].total,1200);
+    assert.equal(sumAllA.days[0].hours[19].total,3800);
+    assert.equal(sumAllA.days[0].hours[19].requests,3);
+    assert.equal(sumA.hoursFrom,dateKey(now-120*86400000));
+    const shifted=new UsageLedger(ledger.directory,{timeZone:'Pacific/Kiritimati'});
+    t.after(()=>shifted.quotaEstimator?.dispose());
+    const shiftedA=await shifted.summary(acctA,now);
+    assert.equal(shiftedA.days[0].date,'2026-11-26');
+    assert.equal(shiftedA.days[0].hours[1].total,1100);
+    assert.equal(shiftedA.unattributedRequests,1);
+    const verifyDb=new DatabaseSync(join(ledger.directory,INDEX_FILENAME),{readOnly:true});
+    try{
+      assert.equal(verifyDb.prepare("SELECT value FROM index_meta WHERE key='schema_version'").get()?.value,'3-hours-v1');
+    }finally{verifyDb.close();}
+  });
+}
+
+test('runSync does not race active ingestLive or delegated collection to steal live rows into LOCAL_SCOPE',async t=>{
+  const ledger=await fixture(t);
+  const acctA=scope('live-sync-race-A');
+  const cidLive='55555555-5555-5555-5555-555555555555';
+  const cidChild='66666666-6666-6666-6666-666666666666';
+  const cidHist='77777777-7777-7777-7777-777777777777';
+  const now=Date.parse('2026-11-28T12:00:00Z');
+  const makeRaw=(cid,rid,at)=>({trajectory:{cascadeId:cid,steps:[],generatorMetadata:[{chatModel:{modelDisplayName:'Gemini 4 Neon (High)',chatStartMetadata:{createdAt:new Date(at).toISOString()},usage:{responseId:rid,inputTokens:'100',cacheReadTokens:'400',cacheWriteTokens:'0',outputTokens:'100'}}}]}});
+  const livePayload=makeRaw(cidLive,'live-turn-1',now-5000);
+  const childPayload=makeRaw(cidChild,'child-turn-1',now-3000);
+  const histPayload=makeRaw(cidHist,'hist-turn-1',now-3*3600*1000);
+  const payloads={[cidLive]:livePayload,[cidChild]:childPayload,[cidHist]:histPayload};
+  const delegatedTasks=new Map([[cidLive,{id:cidLive,scope:acctA,collecting:true,requested:false,children:new Set([cidChild])}]]);
+  const store={
+    identity:acctA,epoch:1,
+    delegated:{tasks:delegatedTasks},
+    listConversations:async()=>[
+      {id:cidLive,status:'RUNNING',modifiedAt:new Date(now).toISOString(),stepCount:1},
+      {id:cidChild,status:'RUNNING',modifiedAt:new Date(now-1000).toISOString(),stepCount:1},
+      {id:cidHist,status:'IDLE',modifiedAt:new Date(now-3*3600*1000).toISOString(),stepCount:1},
+    ],
+    client:{trajectory:async cid=>payloads[cid]},
+  };
+  const tracker=new DesktopUsage(store,ledger,{host:'app',now:()=>now,liveAttributionGraceMs:15*60*1000,discoverLocal:async()=>({conversations:[],errors:0}),sliceMs:0,itemDelay:0});
+  t.after(()=>tracker.dispose());
+
+  // Mirror open-usage click: ingestLive queues cidLive asynchronously, immediately followed by sync(true).
+  tracker.ingestLive(acctA,cidLive,livePayload);
+  await tracker.sync(true);
+  const deadline=Date.now()+3000;
+  while(tracker.liveStates.size>0||ledger.usageWrites.size>0){if(Date.now()>deadline)throw Error('live ingest did not settle');await new Promise(r=>setTimeout(r,10));}
+
+  // Now delegated child finishes via ingestLive; it must also land cleanly in acctA.
+  delegatedTasks.get(cidLive).collecting=false;
+  tracker.ingestLive(acctA,cidChild,childPayload);
+  while(tracker.liveStates.size>0||ledger.usageWrites.size>0){if(Date.now()>deadline)throw Error('child ingest did not settle');await new Promise(r=>setTimeout(r,10));}
+
+  const sumA=await ledger.summary(acctA,now);
+  const sumLocal=await ledger.summary(LOCAL_SCOPE,now);
+  assert.equal(sumA.requests,2,'Both active live conversation and delegated child stay in Account A');
+  assert.equal(sumA.unattributedRequests,1,'Only unowned historical conversation lands in LOCAL_SCOPE');
+  assert.equal(sumLocal.requests,1,'LOCAL_SCOPE must not duplicate or steal active live turns');
+});
+
+test('classifyRequestOwnership prunes deleted authenticated buckets even with includeLocal=false and empty account summary stays stale during writes',async t=>{
+  const ledger=await fixture(t);
+  const acctA=scope('prune-A'),acctB=scope('prune-B'),acctEmpty=scope('empty-C');
+  const now=Date.parse('2026-11-28T12:00:00Z');
+  const rowA={id:scope('req-prune-a'),at:now,model:'Gemini 4 Neon (High)',uncached:10,cacheRead:0,cacheWrite:0,output:10,partial:false,timeBasis:'request-start'};
+  const rowB={id:scope('req-prune-b'),at:now,model:'Gemini 4 Neon (High)',uncached:10,cacheRead:0,cacheWrite:0,output:10,partial:false,timeBasis:'request-start'};
+  const rowL={id:scope('req-local-c'),at:now-7200000,model:'Gemini 4 Neon (High)',uncached:10,cacheRead:0,cacheWrite:0,output:10,partial:false,timeBasis:'request-start'};
+  await ledger.ingestRows(acctA,id,[rowA]);
+  await ledger.ingestRows(acctB,other,[rowB]);
+  await ledger.ingestRows(LOCAL_SCOPE,id,[rowL]);
+  await ledger.summary('all',now);
+
+  // Remove acctA from disk; includeLocal=false ownership scan must still prune stale acctA index rows.
+  await rm(join(ledger.directory,acctA),{recursive:true,force:true});
+  const owned=await classifyRequestOwnership({directory:ledger.directory,scope:acctB,localScope:LOCAL_SCOPE,includeLocal:false,requestIds:[rowA.id,rowB.id]});
+  assert.equal(owned.foreignAuth.has(rowA.id),false,'Deleted authenticated bucket must not remain stale foreignAuth');
+  assert.equal(owned.ownAccount.has(rowB.id),true);
+
+  // Empty authenticated account during an active LOCAL_SCOPE write returns non-blocking 0 tokens marked stale, then settles with accurate unattributedRequests.
+  ledger.beginUsageWrite(LOCAL_SCOPE);
+  const during=await ledger.summary(acctEmpty,now);
+  ledger.endUsageWrite(LOCAL_SCOPE);
+  assert.equal(during.totalTokens,0);
+  assert.equal(during.summaryStale,true);
+  const settled=await ledger.summary(acctEmpty,now);
+  assert.equal(settled.totalTokens,0);
+  assert.equal(settled.unattributedRequests,1);
+  assert.equal(settled.summaryStale,undefined);
 });

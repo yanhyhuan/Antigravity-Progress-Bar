@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {UsageLedger,DesktopUsage} from '../usage.mjs';
+import {UsageLedger,DesktopUsage,LOCAL_SCOPE} from '../usage.mjs';
 import {TrajectoryReader} from '../trajectory-reader.mjs';
 
 const account='a'.repeat(64), id=n=>`${String(n).padStart(8,'0')}-1111-1111-1111-111111111111`;
@@ -36,7 +36,7 @@ test('failed signature-less candidates use persistent retry backoff',async t=>{
  const usage=new DesktopUsage(store,ledger,{host:'app',discoverLocal:async()=>({conversations:[],errors:0})});t.after(()=>usage.dispose());
  await usage.sync();await usage.sync();
  assert.equal(calls,1);
- const state=await ledger.backfillState(account,'app');assert.equal(Object.values(state)[0].state,'retry');assert.ok(Object.values(state)[0].retryAt>Date.now());
+ const state=await ledger.backfillState(LOCAL_SCOPE,'app');assert.equal(Object.values(state)[0].state,'retry');assert.ok(Object.values(state)[0].retryAt>Date.now());
 });
 
 test('repeated identified pagination pages fail before memory budget',async()=>{
@@ -69,8 +69,8 @@ test('full import terminates when a queued conversation is deleted between slice
  const usage=new DesktopUsage(store,ledger,{host:'app',maxCandidatesPerSlice:1,continueDelay:1,discoverLocal:async()=>({conversations:[],errors:0})});t.after(()=>usage.dispose());
  await usage.sync(true);await settleImport(usage);
  assert.deepEqual(attempted,[id(1),id(2)]);assert.equal(lists,1,'A continuation consumes its existing queue without rediscovering every slice');
- assert.equal(usage.fullRemaining.size,0);assert.equal(usage.status,'partial');assert.equal((await ledger.summary(account)).totalTokens,20);
- const checkpoint=await ledger.backfillState(account,'app');assert.equal(Object.values(checkpoint).filter(entry=>entry.state==='retry').length,1,'The unreadable queued history remains retryable, never complete');
+ assert.equal(usage.fullRemaining.size,0);assert.equal(usage.status,'partial');assert.equal((await ledger.summary('all')).totalTokens,20);assert.equal((await ledger.summary(account)).totalTokens,0);
+ const checkpoint=await ledger.backfillState(LOCAL_SCOPE,'app');assert.equal(Object.values(checkpoint).filter(entry=>entry.state==='retry').length,1,'The unreadable queued history remains retryable, never complete');
 });
 
 test('full import retains single-source queued histories through transient discovery failures',async t=>{

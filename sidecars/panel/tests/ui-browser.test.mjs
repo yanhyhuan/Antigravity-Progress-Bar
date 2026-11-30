@@ -106,7 +106,7 @@ test('font sync, scope switching and quota window reference render end-to-end in
   const id = '11111111-1111-1111-1111-111111111111';
   let prefs = { language: 'zh-CN', languageGuideDismissed: true, usageGuideDismissed: true, usageScope: 'local', revision: 1 };
   let panelTheme = { fontFamily: "'Fira Code'", mode: 'dark', dark: { background: '#1e1e1e' } };
-  let signedIn = true, slowFullPoll = false, stressModels = false, billionSpeed = false, usageOnlyCalls = 0, integrationState = null;
+  let signedIn = true, activeAccount = 'acct-hash-1', servedAccount2 = 0, slowFullPoll = false, stressModels = false, billionSpeed = false, usageOnlyCalls = 0, integrationState = null;
   const reset5h = new Date(Date.now() + 3 * 3600000).toISOString();
   const resetWk = new Date(Date.now() + 5 * 86400000).toISOString();
   const stressModelList = [
@@ -125,9 +125,9 @@ test('font sync, scope switching and quota window reference render end-to-end in
     const scope = overrideScope === 'account' || overrideScope === 'local' ? overrideScope : prefs.usageScope;
     const isLocal = scope !== 'account';
     if (!isLocal && !signedIn) {
-      return { accountKey: null, scope: 'account', accountAvailable: false, accountsCount: 2, timeZone: 'Asia/Shanghai', today: '2026-11-16', days: [], models: [], todayTokens: 0, weekTokens: 0, monthTokens: 0, totalTokens: 0, unknownRequests: 0, partialRequests: 0, unreadableFiles: 0, requests: 0, syncing: false, quotaWindows: {} };
+      return { accountKey: null, activeAccountKey: null, scope: 'account', accountAvailable: false, accountsCount: 2, timeZone: 'Asia/Shanghai', today: '2026-11-16', days: [], models: [], todayTokens: 0, weekTokens: 0, monthTokens: 0, totalTokens: 0, unknownRequests: 0, partialRequests: 0, unreadableFiles: 0, requests: 0, syncing: false, quotaWindows: {} };
     }
-    const mult = isLocal ? 3 : 1;
+    const mult = isLocal ? 3 : (activeAccount === 'acct-hash-2' ? 2 : 1);
     if (stressModels) {
       const days = [];
       let totalTokens = 0, totalReqs = 0;
@@ -142,7 +142,8 @@ test('font sync, scope switching and quota window reference render end-to-end in
         days.push({ date: `2026-11-${String(d).padStart(2, '0')}`, models });
       }
       return {
-        accountKey: isLocal ? 'all-local' : 'acct-hash-1',
+        accountKey: isLocal ? 'all-local' : activeAccount,
+        activeAccountKey: signedIn ? activeAccount : null,
         scope: isLocal ? 'local' : 'account',
         accountAvailable: signedIn,
         accountsCount: 2,
@@ -158,11 +159,14 @@ test('font sync, scope switching and quota window reference render end-to-end in
         },
       };
     }
+    if (signedIn && activeAccount === 'acct-hash-2') servedAccount2++;
     return {
-      accountKey: isLocal ? 'all-local' : 'acct-hash-1',
+      accountKey: isLocal ? 'all-local' : activeAccount,
+      activeAccountKey: signedIn ? activeAccount : null,
       scope: isLocal ? 'local' : 'account',
       accountAvailable: signedIn,
       accountsCount: 2,
+      ...(isLocal ? {} : { unattributedRequests: 5 }),
       timeZone: 'Asia/Shanghai',
       today: '2026-11-16',
       models: ['Gemini 4 Hydrogen'],
@@ -438,10 +442,43 @@ test('font sync, scope switching and quota window reference render end-to-end in
   assert.equal(cachedBack.total, '33KToken');
   assert.ok(cachedBack.subtitle.includes('全部流经统计'));
 
-  // Switch back to account to test signed-out state
+  // Switch account while viewing All local: scopeCache for 'account' must invalidate so clicking Current account never flashes Account 1's 11KToken
   slowFullPoll = false;
+  servedAccount2 = 0;
+  activeAccount = 'acct-hash-2';
+  for (let i = 0; i < 160 && servedAccount2 < 1; i++) await new Promise(r => setTimeout(r, 50));
+  assert.ok(servedAccount2 >= 1, 'Expected at least one poll with activeAccountKey=acct-hash-2');
+  await new Promise(r => setTimeout(r, 150));
+  const switchedCheck = await evalJs(`() => {
+    const vs = document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot;
+    vs.querySelector('[data-usage-scope="account"]').click();
+    return {
+      immediateTotal: vs.querySelector('#totals .value')?.textContent,
+      loading: vs.querySelector('.page')?.dataset.scopeLoading || null,
+    };
+  }`);
+  assert.notEqual(switchedCheck.immediateTotal, '11KToken', 'scopeCache must not flash previous account totals after activeAccountKey changed');
+  assert.equal(switchedCheck.loading, 'true', 'invalidated account scope cache should enter loading state');
+  await waitUntil(`() => {
+    const vs = document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot;
+    return vs.querySelector('#totals .value')?.textContent === '22KToken' && vs.getElementById('coverage').textContent.includes('未归属历史');
+  }`, 're-settled to new account with unattributed hint');
+  activeAccount = 'acct-hash-1';
+  await waitUntil(`() => document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot.querySelector('#totals .value')?.textContent === '11KToken'`, 're-settled back to account 1');
+  // Switching back to Account 1 while viewing Current account must also invalidate cached All local (whose quotaWindows belonged to Account 2)
+  const localInvalidatedCheck = await evalJs(`() => {
+    const vs = document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot;
+    vs.querySelector('[data-usage-scope="local"]').click();
+    return {
+      loading: vs.querySelector('.page')?.dataset.scopeLoading || null,
+      introCopy: vs.getElementById('usage-intro-history')?.textContent || '',
+    };
+  }`);
+  assert.equal(localInvalidatedCheck.loading, 'true', 'switching activeAccountKey must invalidate cached All local scope too');
+  assert.ok(localInvalidatedCheck.introCopy.includes('本地历史对话'), 'onboarding copy must explain local history attribution');
+  await waitUntil(`() => document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot.querySelector('#totals .value')?.textContent === '33KToken'`, 're-settled to All local for account 1');
   await evalJs(`() => document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot.querySelector('[data-usage-scope="account"]').click()`);
-  await waitUntil(`() => document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot.querySelector('#totals .value')?.textContent === '11KToken'`, 're-settled to account');
+  await waitUntil(`() => document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot.querySelector('#totals .value')?.textContent === '11KToken'`, 'returned to account 1 scope');
 
   // Signed-out account scope shows empty prompt rather than crashing; toggling back restores data
   signedIn = false;

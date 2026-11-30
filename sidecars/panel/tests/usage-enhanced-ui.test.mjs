@@ -248,6 +248,15 @@ test('merged usage dashboard renders 24h hourly view, CNY/USD cost sorting, comp
     assert.equal(detailsState.hasStrikethrough, true, 'Excluded cacheRead cells render with strikethrough');
     assert.equal(detailsState.drilldownVisible, true, 'Clicking a bar opens drill-down filter banner');
     assert.ok(detailsState.drilldownText.includes('2026-11-19'));
+
+    // The local fixture has no activeAccountKey, as in older snapshots.
+    const localScopeLoading = await evalJs(`() => {
+      const vs = document.getElementById('host').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot;
+      window.dashboard.update({ ...window.fixture, scope: 'account', accountKey: 'new-account', activeAccountKey: 'new-account' });
+      vs.querySelector('[data-usage-scope="local"]').click();
+      return vs.querySelector('.page').dataset.scopeLoading;
+    }`);
+    assert.equal(localScopeLoading, 'true', 'Learning the account identity invalidates the cached local view');
   } finally {
     try { cdp?.close(); } catch {}
     killBrowser(child);

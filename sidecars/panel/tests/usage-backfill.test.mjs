@@ -5,7 +5,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {UsageLedger,DesktopUsage} from '../usage.mjs';
+import {UsageLedger,DesktopUsage,LOCAL_SCOPE} from '../usage.mjs';
 import {TrajectoryReader} from '../trajectory-reader.mjs';
 import {discoverLocalConversations} from '../local-conversations.mjs';
 const account='a'.repeat(64),otherAccount='b'.repeat(64);
@@ -41,9 +41,10 @@ test('backfill imports every page for an unlisted conversation and migrates an e
  }};
  const reader=new TrajectoryReader(client);client.trajectory=(...args)=>reader.read(...args);
  const usage=tracker(t,{...baseStore(),client},ledger);await usage.sync();
- assert.equal((await ledger.summary(account)).totalTokens,40);assert.equal((await ledger.summary(account)).requests,2);
+ assert.equal((await ledger.summary('all')).totalTokens,40);assert.equal((await ledger.summary('all')).requests,2);
+ assert.equal((await ledger.summary(account)).totalTokens,20,'pre-owned request stays in account while newly backfilled history goes to unattributed local scope');assert.equal((await ledger.summary(account)).requests,1);
  assert.deepEqual(calls.filter(([n])=>n.includes('Metadata')).map(([,p])=>p.generatorMetadataOffset),[0,1,2]);
- assert.equal(usage.status,'ready');const journal=await ledger.backfillState(account,'app');assert.equal(journal[key(id)].state,'complete');
+ assert.equal(usage.status,'ready');const journal=await ledger.backfillState(LOCAL_SCOPE,'app');assert.equal(journal[key(id)].state,'complete');
 });
 
 test('successful backfill survives restart, changed archives reimport, and refresh never double counts',async t=>{
@@ -51,7 +52,7 @@ test('successful backfill survives restart, changed archives reimport, and refre
  const discoverLocal=async()=>({conversations:[{id,signature}],errors:0});const first=tracker(t,store,ledger,{discoverLocal});await first.sync();first.dispose();
  const second=tracker(t,store,new UsageLedger(ledger.directory),{discoverLocal});await second.sync();assert.equal(calls,1);
  signature='two';await second.sync();assert.equal(calls,2);await second.sync(true);assert.equal(calls,3);
- assert.equal((await ledger.summary(account)).requests,2);const saved=await readFile(join(ledger.directory,account,'backfill-v1.json'),'utf8');assert.equal(saved.includes(id),false);
+ assert.equal((await ledger.summary('all')).requests,2);assert.equal((await ledger.summary(account)).requests,0);const saved=await readFile(join(ledger.directory,LOCAL_SCOPE,'backfill-v1.json'),'utf8');assert.equal(saved.includes(id),false);
 });
 
 test('failed history stays partial, respects backoff, retries automatically and allows manual override',async t=>{
@@ -64,14 +65,14 @@ test('failed history stays partial, respects backoff, retries automatically and 
 test('refresh requested during pending incremental import runs a full follow-up pass',async t=>{
  const {ledger}=await setup(t);let calls=0,release;const store=baseStore();store.client.trajectory=async()=>{calls++;if(calls===1)await new Promise(r=>{release=r;});return raw();};
  const usage=tracker(t,store,ledger);const pending=usage.sync();while(!release)await delay(1);
- const forced=usage.sync(true);release();await Promise.all([pending,forced]);assert.equal(calls,2);assert.equal((await ledger.summary(account)).requests,2);
+ const forced=usage.sync(true);release();await Promise.all([pending,forced]);assert.equal(calls,2);assert.equal((await ledger.summary('all')).requests,2);assert.equal((await ledger.summary(account)).requests,0);
 });
 
 test('account or backend change during a read cannot import into either wrong ledger',async t=>{
  const {ledger}=await setup(t);let release;const store=baseStore();store.client.trajectory=()=>new Promise(r=>{release=r;});
  const usage=tracker(t,store,ledger);const pending=usage.sync();while(!release)await delay(1);store.identity=otherAccount;store.epoch++;release(raw());await pending;
- assert.equal((await ledger.summary(account)).totalTokens,0);assert.equal((await ledger.summary(otherAccount)).totalTokens,0);
- store.client.trajectory=async()=>raw();await usage.sync();assert.equal((await ledger.summary(otherAccount)).requests,2);
+ assert.equal((await ledger.summary(account)).totalTokens,0);assert.equal((await ledger.summary(otherAccount)).totalTokens,0);assert.equal((await ledger.summary('all')).totalTokens,0);
+ store.client.trajectory=async()=>raw();await usage.sync();assert.equal((await ledger.summary('all')).requests,2);assert.equal((await ledger.summary(otherAccount)).requests,0);
 });
 
 test('reader stops paginating when the authenticated scope is superseded',async()=>{
@@ -84,7 +85,7 @@ test('an import that changes on disk is retried instead of marked complete',asyn
  await ledger.ingest(account,id,raw());
  store.client.trajectory=async()=>raw(2);
  const usage=tracker(t,store,ledger,{discoverLocal:async()=>({conversations:[{id,signature:'one',readSignature:async()=> 'two'}],errors:0})});
- await usage.sync();assert.equal(usage.status,'partial');assert.equal((await ledger.backfillState(account,'app'))[key(id)].state,'retry');
+ await usage.sync();assert.equal(usage.status,'partial');assert.equal((await ledger.backfillState(LOCAL_SCOPE,'app'))[key(id)].state,'retry');
  assert.equal((await ledger.summary(account)).totalTokens,40,'An unstable source cannot replace the known statistics');
 });
 
@@ -121,7 +122,7 @@ test('settled listed histories reuse verified disk and host checkpoints after re
  store.client.trajectory=async()=>{calls++;return raw();};
  const first=tracker(t,store,ledger);await first.sync();first.dispose();
  const restarted=tracker(t,store,new UsageLedger(ledger.directory));await restarted.sync();assert.equal(calls,1);
- assert.equal((await restarted.snapshot()).totalTokens,40);assert.equal(restarted.status,'ready');
+ assert.equal((await restarted.snapshot({scope:'local'})).totalTokens,40);assert.equal((await restarted.snapshot({scope:'account'})).totalTokens,0);assert.equal(restarted.status,'ready');
  await restarted.sync(true);assert.equal(calls,2,'Manual refresh still revalidates completed histories');
 });
 
@@ -146,19 +147,19 @@ test('delegated histories absent from disk and lists survive slices, cycles, res
  };
  const first=tracker(t,store,ledger,{sliceMs:0,continueDelay:5});await first.sync();
  const settle=async usage=>{const end=Date.now()+3000;while(usage.continuation||usage.pending){if(Date.now()>end)throw Error('Delegation backfill failed to settle');await delay(5);}};
- await settle(first);assert.deepEqual(calls,[id,other,grandchild]);assert.equal((await ledger.summary(account)).totalTokens,60);
- assert.equal((await ledger.backfillState(account,'app'))[key(id)].hasDelegates,true);
+ await settle(first);assert.deepEqual(calls,[id,other,grandchild]);assert.equal((await ledger.summary('all')).totalTokens,60);assert.equal((await ledger.summary(account)).totalTokens,0);
+ assert.equal((await ledger.backfillState(LOCAL_SCOPE,'app'))[key(id)].hasDelegates,true);
  first.dispose();calls.length=0;childOutput=30;
  const restarted=tracker(t,store,new UsageLedger(ledger.directory),{sliceMs:0,continueDelay:5});await restarted.sync();await settle(restarted);
- assert.deepEqual(calls,[id,other,grandchild]);assert.equal((await restarted.ledger.summary(account)).totalTokens,80);
- await restarted.sync(true);await settle(restarted);assert.equal((await restarted.ledger.summary(account)).totalTokens,80);
- const checkpoint=await readFile(join(ledger.directory,account,'backfill-v1.json'),'utf8');assert.equal(checkpoint.includes(other),false,'Checkpoint keeps hashed identities only');
+ assert.deepEqual(calls,[id,other,grandchild]);assert.equal((await restarted.ledger.summary('all')).totalTokens,80);
+ await restarted.sync(true);await settle(restarted);assert.equal((await restarted.ledger.summary('all')).totalTokens,80);
+ const checkpoint=await readFile(join(ledger.directory,LOCAL_SCOPE,'backfill-v1.json'),'utf8');assert.equal(checkpoint.includes(other),false,'Checkpoint keeps hashed identities only');
 });
 
 test('old completed checkpoints recheck once to discover omitted delegated histories',async t=>{
  const {ledger}=await setup(t),store=baseStore();let reads=0;
  const oldSignature=key('one'+JSON.stringify([undefined,undefined,undefined,undefined]));
- await ledger.saveBackfillState(account,'app',{[key(id)]:{signature:oldSignature,state:'complete',failures:0,retryAt:0}});
+ await ledger.saveBackfillState(LOCAL_SCOPE,'app',{[key(id)]:{signature:oldSignature,state:'complete',failures:0,retryAt:0}});
  store.client.trajectory=async()=>{reads++;return raw();};
  const usage=tracker(t,store,ledger);await usage.sync();assert.equal(reads,1);
  await usage.sync();assert.equal(reads,1,'The migration does not repeatedly reread ordinary settled history');
@@ -252,7 +253,7 @@ test('discoverLocalConversations preserves signatures, filters unlisted brain-on
  assert.equal(calls.includes(orphanId),false,'Unlisted brain-only orphan must not trigger RPC');
  assert.equal(calls.includes(settledId),true);
  assert.equal(calls.includes(freshId),true);
- const journal=await ledger.backfillState(account,'app');
+ const journal=await ledger.backfillState(LOCAL_SCOPE,'app');
  assert.equal(journal[key(orphanId)],undefined);
  assert.equal(journal[key(settledId)].state,'complete');
  assert.equal(journal[key(bothId)].state,'complete');

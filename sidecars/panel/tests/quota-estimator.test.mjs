@@ -91,15 +91,15 @@ test('regime-shift detection bypasses display immediately and requires non-overl
 });
 
 test('mid-cycle reset resets request counter anchor too (pre-reset requests cannot satisfy post-reset thresholds)', () => {
-  // Case A: No prior yet; bounce from 6% -> 4% after 120 pre-reset requests.
+  // Case A: No prior yet (7% < priorUpdateMinUsed 8%); genuine mid-cycle bounce from 7% -> 3% (-4%) after 120 pre-reset requests.
   const estA = new QuotaEstimator();
-  estA.estimate(ACCT, weeklySpec(0.94, 29930080), { observedTokens: 60_000_000, requests: 120 });
-  estA.estimate(ACCT, weeklySpec(0.96, 29930080), { observedTokens: 60_000_000, requests: 120 });
-  // Post-reset: +2% used and ONLY +2 post-reset requests (total 122, but effReqs = 2 < 5)
-  const tooFewReqs = estA.estimate(ACCT, weeklySpec(0.94, 29930080), { observedTokens: 80_000_000, requests: 122 });
+  estA.estimate(ACCT, weeklySpec(0.93, 29930080), { observedTokens: 70_000_000, requests: 120 });
+  estA.estimate(ACCT, weeklySpec(0.97, 29930080), { observedTokens: 70_000_000, requests: 120 });
+  // Post-reset: +2% used (3% -> 5%) and ONLY +2 post-reset requests (total 122, but effReqs = 2 < 5)
+  const tooFewReqs = estA.estimate(ACCT, weeklySpec(0.95, 29930080), { observedTokens: 90_000_000, requests: 122 });
   assert.equal(tooFewReqs.estimatedFullTokens, null, 'pre-reset 120 requests must not satisfy post-reset coldMinReqs=5');
   // Once post-reset reaches +5 requests (total 125) at +2% used -> displays exact post-anchor 1.0B
-  const enoughReqs = estA.estimate(ACCT, weeklySpec(0.94, 29930080), { observedTokens: 80_000_000, requests: 125 });
+  const enoughReqs = estA.estimate(ACCT, weeklySpec(0.95, 29930080), { observedTokens: 90_000_000, requests: 125 });
   assert.equal(enoughReqs.estimatedFullTokens, 1_000_000_000);
 
   // Case B: With 1.0B prior; bounce from 40% -> 30% after 120 pre-reset requests.
@@ -286,4 +286,187 @@ test('mid-cycle reset uses post-anchor USD/token rate instead of pre-reset blend
   assert.ok(res.estimatedFullUsd >= 195 && res.estimatedFullUsd <= 205, `expected ~$200 full USD, got ${res.estimatedFullUsd}`);
   // Post-anchor rate is $1.00/M -> ~200M full tokens (NOT ~600M from pre+post $150/450M=$0.333/M)
   assert.ok(res.estimatedFullTokens >= 195_000_000 && res.estimatedFullTokens <= 205_000_000, `expected ~200M full tokens, got ${res.estimatedFullTokens}`);
+});
+
+test('upstream 0.5%-0.9% oscillating API jitter never triggers midCycleReset or distorts weekly full estimate (Issue #29)', () => {
+  const est = new QuotaEstimator();
+  // Cycle 1 establishes ~$105 USD prior (~186.8M tokens at $0.562/M)
+  est.estimate(ACCT, weeklySpec(0.80, 29920000), {
+    observedTokens: 37_360_000,
+    observedCostUsd: 21.0,
+    pricedTokens: 37_360_000,
+    requests: 60,
+  });
+
+  // Cycle 2 progresses with repeated 0.7%-0.9% alternating truncation jitter (72.0 <-> 72.7, 71.0 <-> 71.9, 59.9 <-> 60.6)
+  const polls = [
+    [0.900, 18_700_000, 10.51, 30],
+    [0.800, 37_400_000, 21.02, 60],
+    [0.720, 52_300_000, 29.39, 85],
+    [0.727, 52_350_000, 29.42, 86], // +0.7% jitter bounce
+    [0.710, 54_200_000, 30.46, 90],
+    [0.719, 54_250_000, 30.49, 91], // +0.9% jitter bounce
+    [0.700, 56_100_000, 31.53, 95],
+    [0.708, 56_150_000, 31.56, 96], // +0.8% jitter bounce
+    [0.599, 72_680_000, 41.18, 130],
+    [0.606, 72_680_000, 41.18, 130], // +0.7% jitter bounce (exact Issue #29 trigger!)
+    [0.569, 80_490_000, 45.24, 145], // +7.81M at slightly lower $0.520/M short-term rate
+    [0.549, 82_600_000, 46.50, 150], // +2.11M next step
+  ];
+  let at569, at549;
+  for (const [rem, tok, cost, reqs] of polls) {
+    const out = est.estimate(ACCT, weeklySpec(rem, 29930080), {
+      observedTokens: tok,
+      observedCostUsd: cost,
+      pricedTokens: tok,
+      requests: reqs,
+    });
+    if (rem === 0.569) at569 = out;
+    if (rem === 0.549) at549 = out;
+  }
+
+  const entry = est.accounts.get(ACCT).get('gemini:weekly');
+  assert.equal(entry.midCycleReset, false, '0.5%-0.9% jitter must never trigger midCycleReset');
+  assert.equal(entry.pendingBounce, null);
+  // Straight ratio at 43.1% is 80.49M / 0.431 = 186.75M; must stay tightly aligned (not 208.1M!)
+  assert.ok(at569.estimatedFullTokens >= 180_000_000 && at569.estimatedFullTokens <= 193_000_000, `got ${at569.estimatedFullTokens}`);
+  assert.ok(at549.estimatedFullTokens >= 178_000_000 && at549.estimatedFullTokens <= 193_000_000, `got ${at549.estimatedFullTokens}`);
+  assert.ok(Math.abs(at569.estimatedFullTokens - at549.estimatedFullTokens) < 8_000_000, 'estimate must not swing violently between adjacent polls');
+});
+
+test('transient single-response large quota glitch does not wipe samples across cached polls (Issue #29)', () => {
+  const est = new QuotaEstimator();
+  est.estimate(ACCT, weeklySpec(0.85, 29930080), { observedTokens: 30_000_000, observedCostUsd: 15.0, pricedTokens: 30_000_000, requests: 20 });
+  est.estimate(ACCT, weeklySpec(0.70, 29930080), { observedTokens: 60_000_000, observedCostUsd: 30.0, pricedTokens: 60_000_000, requests: 40 });
+  est.estimate(ACCT, weeklySpec(0.60, 29930080), { observedTokens: 80_000_000, observedCostUsd: 40.0, pricedTokens: 80_000_000, requests: 60 });
+
+  // Single glitchy API response jumps remaining up by +6% (0.60 -> 0.66) and stays cached across repeated polls
+  const glitch1 = est.estimate(ACCT, weeklySpec(0.66, 29930080), { observedTokens: 80_000_000, observedCostUsd: 40.0, pricedTokens: 80_000_000, requests: 60 });
+  const glitch2 = est.estimate(ACCT, weeklySpec(0.66, 29930080), { observedTokens: 80_500_000, observedCostUsd: 40.25, pricedTokens: 80_500_000, requests: 61 });
+  assert.equal(glitch1.estimatedFullTokens, null, 'unconfirmed bounce suppresses distorted estimate');
+  assert.equal(glitch2.estimatedFullTokens, null, 'cached identical bounce stays pending without wiping history');
+  assert.equal(est.accounts.get(ACCT).get('gemini:weekly').midCycleReset, false);
+  assert.equal(est.accounts.get(ACCT).get('gemini:weekly').samples.length, 3);
+
+  // Next real quota refresh reverts back to 59.5% -> pendingBounce clears, full history intact!
+  const recovered = est.estimate(ACCT, weeklySpec(0.595, 29930080), { observedTokens: 81_000_000, observedCostUsd: 40.5, pricedTokens: 81_000_000, requests: 62 });
+  const entry = est.accounts.get(ACCT).get('gemini:weekly');
+  assert.equal(entry.midCycleReset, false);
+  assert.equal(entry.pendingBounce, null);
+  assert.equal(entry.samples.length, 4);
+  assert.ok(recovered.estimatedFullTokens >= 198_000_000 && recovered.estimatedFullTokens <= 202_000_000, `got ${recovered.estimatedFullTokens}`);
+});
+
+test('self-heals legacy v0.9.19 jitter-polluted midCycleReset entries on load while preserving genuine resets (Issue #29)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ag-quota-heal-'));
+  try {
+    const { writeFile } = await import('node:fs/promises');
+    const ACCT_REAL = 'b'.repeat(64);
+    await writeFile(join(dir, 'quota-calibration-v1.json'), JSON.stringify({
+      version: 1,
+      accounts: {
+        // Exact Issue #29 polluted state: 0.7% jitter at 39.41% falsely set midCycleReset=true
+        [ACCT]: {
+          'gemini:weekly': {
+            priorFullTokens: 185_000_000,
+            priorBaseFullTokens: 185_000_000,
+            priorCycles: 1,
+            priorFullUsd: 102.15,
+            priorBaseFullUsd: 102.15,
+            priorUsdCycles: 1,
+            resetMinute: 29930080,
+            midCycleReset: true,
+            anchorTokens: 72_680_000,
+            anchorCostUsd: 41.18,
+            anchorUsed: 0.39411,
+            anchorReqs: 130,
+            samples: [
+              { t: 72_680_000, c: 41.18, u: 0.39411, r: 130 },
+              { t: 80_490_000, c: 45.245, u: 0.43091, r: 145 },
+            ],
+          },
+        },
+        // Genuine mid-cycle 10% top-up (40% -> 30%, preCostFull = $40 / 0.30 = $133.3 vs $100 prior): MUST stay midCycleReset=true
+        [ACCT_REAL]: {
+          'gemini:weekly': {
+            priorFullUsd: 100.0,
+            priorBaseFullUsd: 100.0,
+            priorUsdCycles: 1,
+            resetMinute: 29930080,
+            midCycleReset: true,
+            anchorTokens: 80_000_000,
+            anchorCostUsd: 40.0,
+            anchorUsed: 0.30,
+            anchorReqs: 100,
+            samples: [
+              { t: 80_000_000, c: 40.0, u: 0.30, r: 100 },
+            ],
+          },
+        },
+      },
+    }));
+    const est = new QuotaEstimator(dir);
+    await est.load();
+
+    const healedEntry = est.accounts.get(ACCT).get('gemini:weekly');
+    assert.equal(healedEntry.midCycleReset, false, 'jitter-triggered legacy midCycleReset should self-heal');
+    assert.equal(healedEntry.anchorTokens, 0);
+    assert.equal(healedEntry.anchorUsed, 0);
+
+    const out = est.estimate(ACCT, weeklySpec(0.56909, 29930080), {
+      observedTokens: 80_490_000,
+      observedCostUsd: 45.245,
+      pricedTokens: 80_490_000,
+      requests: 145,
+    });
+    // Restored full-cycle ratio (~186.8M) instead of inflated 208.1M
+    assert.ok(out.estimatedFullTokens >= 182_000_000 && out.estimatedFullTokens <= 192_000_000, `got ${out.estimatedFullTokens}`);
+
+    const realEntry = est.accounts.get(ACCT_REAL).get('gemini:weekly');
+    assert.equal(realEntry.midCycleReset, true, 'genuine mid-cycle top-up must remain isolated');
+    assert.equal(realEntry.anchorUsed, 0.30);
+    est.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('small post-anchor sample after genuine midCycleReset smooths short-term rate noise toward whole-cycle rate (Issue #29)', () => {
+  const est = new QuotaEstimator();
+  // Cycle 1 prior: $105 USD
+  est.estimate(ACCT, weeklySpec(0.80, 29920000), {
+    observedTokens: 37_360_000,
+    observedCostUsd: 21.0,
+    pricedTokens: 37_360_000,
+    requests: 50,
+  });
+  // Cycle 2 runs to 40% at $0.562/M ($42.0 / 74.73M), then genuine global reset back to 99% (1% used)
+  est.estimate(ACCT, weeklySpec(0.60, 29930080), {
+    observedTokens: 74_730_000,
+    observedCostUsd: 42.0,
+    pricedTokens: 74_730_000,
+    requests: 120,
+  });
+  est.estimate(ACCT, weeklySpec(0.99, 29930080), {
+    observedTokens: 74_730_000,
+    observedCostUsd: 42.0,
+    pricedTokens: 74_730_000,
+    requests: 120,
+  });
+  // Post-reset small 3.5% sample with slightly lower short-term cache rate ($0.515/M, ~8% lower than $0.562/M)
+  est.estimate(ACCT, weeklySpec(0.975, 29930080), {
+    observedTokens: 77_790_000,
+    observedCostUsd: 43.575,
+    pricedTokens: 77_790_000,
+    requests: 125,
+  });
+  const res = est.estimate(ACCT, weeklySpec(0.955, 29930080), {
+    observedTokens: 81_870_000,
+    observedCostUsd: 45.675,
+    pricedTokens: 81_870_000,
+    requests: 130,
+  });
+  assert.equal(est.accounts.get(ACCT).get('gemini:weekly').midCycleReset, true);
+  // USD full is ~$105; smoothed rate (~$0.553/M) keeps tokens near ~190M instead of inflating to >203M via raw $0.515/M
+  assert.ok(res.estimatedFullTokens >= 184_000_000 && res.estimatedFullTokens <= 195_000_000, `expected smoothed ~190M, got ${res.estimatedFullTokens}`);
 });
