@@ -5,12 +5,12 @@ import {MetricsStore} from '../store.mjs';
 
 const parent='11111111-1111-1111-1111-111111111111';
 const child='22222222-2222-2222-2222-222222222222';
-const sample=(id,output,cached,used)=>({trajectory:{cascadeId:id,steps:[],generatorMetadata:[{
+const sample=(id,output,cachedRatio,used)=>({trajectory:{cascadeId:id,steps:[],generatorMetadata:[{
   chatModel:{modelDisplayName:'Fixture',streamingDuration:'2s',
-    chatStartMetadata:{contextWindowMetadata:{estimatedTokensUsed:used,maxContextTokens:100000}},
-    usage:{inputTokens:400,cacheReadTokens:cached,outputTokens:output,responseOutputTokens:output,apiProvider:'API_PROVIDER_GOOGLE_GEMINI'}},
+    chatStartMetadata:{contextWindowMetadata:{estimatedTokensUsed:used+5000,maxContextTokens:100000}},
+    usage:{inputTokens:Math.round(used*(1-cachedRatio)),cacheReadTokens:Math.round(used*cachedRatio),outputTokens:output,responseOutputTokens:output,apiProvider:'API_PROVIDER_GOOGLE_GEMINI'}},
 }]}});
-const samples={[parent]:sample(parent,100,600,44000),[child]:sample(child,180,100,12000)};
+const samples={[parent]:sample(parent,100,.6,44000),[child]:sample(child,180,.2,12000)};
 
 function fixture(t,{trajectory}={}){
   const state={lists:0,reads:[],historyReads:0,saved:new Map()};

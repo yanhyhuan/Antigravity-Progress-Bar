@@ -4,9 +4,10 @@ import {budgetError} from './collection-state.mjs';
 import {normalizeConversationId} from './delegation.mjs';
 const scalar='scalar',nonempty='nonempty',presence='presence',calls='calls',guid='conversationId';
 const usage=Object.fromEntries(['inputTokens','outputTokens','responseOutputTokens','thinkingOutputTokens','cacheReadTokens','cacheWriteTokens','apiProvider','responseId','messageId','model'].map(k=>[k,scalar]));
+const retryUsage=Object.fromEntries(['outputTokens','responseOutputTokens','thinkingOutputTokens'].map(k=>[k,scalar]));
 const duration={seconds:scalar,nanos:scalar};
 const generators={'*':{stepIndices:{'*':scalar},chatModel:{usage,model:scalar,modelDisplayName:scalar,responseModel:scalar,
- streamingDuration:duration,timeToFirstToken:duration,retryInfos:{'*':{usage}},
+ streamingDuration:duration,timeToFirstToken:duration,retryInfos:{'*':{usage:retryUsage}},
  chatStartMetadata:{createdAt:scalar,contextWindowMetadata:{estimatedTokensUsed:scalar,maxContextTokens:scalar}}}}};
 const subagentResult={conversationId:guid},subagentResults={'*':subagentResult};
 const invokeSubagent={conversationId:guid,results:subagentResults};
@@ -27,7 +28,7 @@ const schema={trajectory:{cascadeId:scalar,trajectoryId:scalar,steps,generatorMe
  trajectorySummaries:summaries};
 const DROP=Symbol('discard');
 export class TrajectoryJson {
- constructor({maxRetainedBytes=8*1024*1024,projection=schema,onRecord=null,recordKeys=null}={}){this.maxRetainedBytes=maxRetainedBytes;this.projection=projection;this.onRecord=onRecord;this.recordCounts={steps:0,generatorMetadata:0};this.streamedKinds=new Set();this.recordKeys=recordKeys;this.emitted=0;if(recordKeys&&(!Array.isArray(recordKeys)||recordKeys.length>8||recordKeys.some(k=>typeof k!=='string'||!Object.hasOwn(projection,k))))throw Error('Invalid streamed record keys');}
+ constructor({maxRetainedBytes=Infinity,projection=schema,onRecord=null,recordKeys=null}={}){this.maxRetainedBytes=maxRetainedBytes;this.projection=projection;this.onRecord=onRecord;this.recordCounts={steps:0,generatorMetadata:0};this.streamedKinds=new Set();this.recordKeys=recordKeys;this.emitted=0;if(recordKeys&&(!Array.isArray(recordKeys)||recordKeys.length>8||recordKeys.some(k=>typeof k!=='string'||!Object.hasOwn(projection,k))))throw Error('Invalid streamed record keys');}
  stack=[];token=null;result=undefined;done=false;retained=0;
  fail(){throw new Error('Antigravity 接口返回了无法解析的数据');}
  charge(n){if((this.retained+=n)>this.maxRetainedBytes)throw budgetError('retained-fields',this.retained,this.maxRetainedBytes);}

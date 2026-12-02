@@ -80,10 +80,10 @@ const resolveIdeContext=targetContext=>{
   return ctx;
 };
 const preferences=new PreferencesStore({file:join(data,'preferences.json')});
-const files=await Promise.all(['compat/i18n.cjs','compat/inline-widget.cjs','compat/theme.cjs','ide/surface.cjs','compat/usage-ui.cjs','compat/pricing.cjs'].map(f=>readFile(join(root,f),'utf8')));
+const files=await Promise.all(['compat/i18n.cjs','compat/inline-widget.cjs','compat/theme.cjs','ide/surface.cjs','compat/usage-ui.cjs','compat/pricing.cjs','compat/context-ui.cjs'].map(f=>readFile(join(root,f),'utf8')));
 const extract=s=>s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'');
 if(!await ownership.claim())process.exit(0);
-const usageSource=`window.__agPulsePricingFactory=(${extract(files[5])});window.__agPulseUsageFactory=(${extract(files[4])});`;
+const usageSource=`window.__agPulsePricingFactory=(${extract(files[5])});window.__agPulseUsageFactory=(${extract(files[4])});window.__agPulseContextFactory=(${extract(files[6])});`;
 const owner=ownership.token;
 const adapter=`window.__agPulseSurface=(${extract(files[3])})();`;
 const source=makeRendererSource(...files.slice(0,3),owner,ownership.startedAt,adapter+usageSource);
@@ -101,7 +101,7 @@ const snapshot=async(input,targetContext=null)=>{
   if(input?.usageOnly===true){
     const discoverAndRefresh=async()=>{
       const server=await activeClient.discover();
-      if(server.pid!==activeStore.serverPid){activeStore.epoch++;activeStore.background?.reset();activeStore.delegated.reset();activeStore.transcripts?.reset();activeStore.identity=null;activeStore.identityAt=0;activeStore.quota=null;activeStore.quotaAt=0;activeStore.sessions.clear();activeStore.clearUsagePersistenceErrors();activeStore.serverPid=server.pid;}
+      if(server.pid!==activeStore.serverPid){activeStore.epoch++;activeStore.background?.reset();activeStore.delegated.reset();activeStore.transcripts?.reset();activeStore.identity=null;activeStore.identityAt=0;activeStore.quota=null;activeStore.quotaAt=0;activeStore.sessions.clear();activeStore.compositionCache?.clear();activeStore.clearUsagePersistenceErrors();activeStore.serverPid=server.pid;}
       await activeStore.refreshQuota(false);
     };
     if(!activeStore.serverPid&&!activeStore.identity){
@@ -118,7 +118,7 @@ const snapshot=async(input,targetContext=null)=>{
   else{
     try{
       const server=await activeClient.discover();
-      if(server.pid!==activeStore.serverPid){activeStore.epoch++;activeStore.background?.reset();activeStore.delegated.reset();activeStore.transcripts?.reset();activeStore.identity=null;activeStore.identityAt=0;activeStore.quota=null;activeStore.quotaAt=0;activeStore.sessions.clear();activeStore.clearUsagePersistenceErrors();activeStore.serverPid=server.pid;}
+      if(server.pid!==activeStore.serverPid){activeStore.epoch++;activeStore.background?.reset();activeStore.delegated.reset();activeStore.transcripts?.reset();activeStore.identity=null;activeStore.identityAt=0;activeStore.quota=null;activeStore.quotaAt=0;activeStore.sessions.clear();activeStore.compositionCache?.clear();activeStore.clearUsagePersistenceErrors();activeStore.serverPid=server.pid;}
       await activeStore.refreshQuota(input.force);
       value={connection:'live',speed:null,groups:activeStore.quota||[],quotaUpdatedAt:new Date(activeStore.quotaAt).toISOString()};
     }catch{value={connection:'offline',speed:null,groups:[],error:ctx.remote?'IDE remote API unavailable':'IDE local API unavailable'};}

@@ -10,8 +10,8 @@ import {syncAndSummarizeIndex,syncOwnershipIndex} from './usage-index.mjs';
 const keys=['uncached','cacheRead','cacheWrite','output'],HASH=/^[a-f0-9]{64}$/;
 const rowTotal=r=>keys.reduce((n,k)=>n+(r[k]??0),0);
 const valid=r=>r&&HASH.test(r.id)&&typeof r.model==='string'&&r.model.length<=120&&(r.at===null||Number.isSafeInteger(r.at)&&r.at>=0)&&keys.every(k=>r[k]===null||Number.isSafeInteger(r[k])&&r[k]>=0);
-const budget=256*1024*1024,cancel=new Int32Array(workerData.cancel),sleeper=new Int32Array(new SharedArrayBuffer(4));let operations=0;
-function check(){if(Atomics.load(cancel,0))throw Error('Usage operation cancelled');if(++operations%512===0)Atomics.wait(sleeper,0,0,1);}
+const budget=256*1024*1024,cancel=new Int32Array(workerData.cancel),sleeper=new Int32Array(new SharedArrayBuffer(4));let operations=0,lastYield=Date.now();
+function check(){if(Atomics.load(cancel,0))throw Error('Usage operation cancelled');if(++operations%512===0){const now=Date.now();if(now-lastYield>=25){Atomics.wait(sleeper,0,0,1);lastYield=Date.now();}}}
 function database(file,{trackAccount=false}={}){const db=new DatabaseSync(file);db.exec(`PRAGMA journal_mode=DELETE;PRAGMA synchronous=FULL;PRAGMA temp_store=FILE;PRAGMA cache_size=-2048;PRAGMA mmap_size=0;PRAGMA max_page_count=65536;CREATE TABLE records(id TEXT PRIMARY KEY,j TEXT NOT NULL${trackAccount?',acct INTEGER NOT NULL DEFAULT 0':''});CREATE TABLE meta(account TEXT NOT NULL);`);db.prepare('INSERT INTO meta VALUES(?)').run(workerData.scope);return db;}
 async function rows(file,accept,{job=false,expectedAccount=workerData.scope}={}){
  check();if((await lstat(file)).isSymbolicLink())throw Error('Linked usage source rejected');const info=await stat(file);if(info.size>budget)throw Error('Usage source exceeds disk budget');

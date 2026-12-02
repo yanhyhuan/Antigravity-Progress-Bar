@@ -10,10 +10,9 @@ const checkPageIds=(seen,items,extract)=>{
  if(ids.length===items.length){const fingerprint='page:'+JSON.stringify(ids);if(seen.has(fingerprint))throw new Error('会话统计分页重复返回');seen.add(fingerprint);}
 };
 export class TrajectoryReader {
- // Serialized statistics budget, not transcript/response size. Local resource
- // experiments cover 1K/8K/32K records; 8 MiB bounds retained objects well below
- // the 32K-record case (~100 MiB extra heap). See docs/LONG_CONVERSATIONS.md.
- constructor(client,{budgetBytes=8*1024*1024,cacheBudgetBytes=budgetBytes,maxCachedEntries=4,idleRecheckMs=10000,maxSummaryEntries=4096,maxPages=4096}={}){this.client=client;this.budgetBytes=budgetBytes;this.cacheBudgetBytes=cacheBudgetBytes;this.maxCachedEntries=maxCachedEntries;this.idleRecheckMs=idleRecheckMs;this.maxSummaryEntries=maxSummaryEntries;this.maxPages=maxPages;}
+ // Active conversations read without an artificial 8 MiB per-conversation wall;
+ // inactive cached prefixes stay bounded by cacheBudgetBytes (32 MiB) and LRU.
+ constructor(client,{budgetBytes=Infinity,cacheBudgetBytes=32*1024*1024,maxCachedEntries=4,idleRecheckMs=10000,maxSummaryEntries=4096,maxPages=4096}={}){this.client=client;this.budgetBytes=budgetBytes;this.cacheBudgetBytes=cacheBudgetBytes;this.maxCachedEntries=maxCachedEntries;this.idleRecheckMs=idleRecheckMs;this.maxSummaryEntries=maxSummaryEntries;this.maxPages=maxPages;}
  failures=new Map();
  entries=new Map();usagePending=new Map();epoch=0;endpoint=null;summaries=null;summaryAt=-Infinity;summaryPending=null;cachedBytes=0;
  reset(){this.epoch++;this.entries.clear();this.usagePending.clear();this.failures.clear();this.summaries=null;this.summaryAt=-Infinity;this.summaryPending=null;this.cachedBytes=0;}
@@ -144,7 +143,7 @@ export class TrajectoryReader {
    }
    const steps=incremental?old.trajectory.steps.slice(0,stepOffset):[];
    const generators=incremental?old.trajectory.generatorMetadata.slice(0,metadataOffset):[];
-   let bytes=Buffer.byteLength(JSON.stringify({steps,generatorMetadata:generators}));const deadline=this.client.now()+30000;
+   let bytes=Buffer.byteLength(JSON.stringify({steps,generatorMetadata:generators}));const deadline=this.client.now()+120000;
    const append=(target,items)=>{
     for(const item of items){bytes+=Buffer.byteLength(JSON.stringify(item))+1;if(bytes>this.budgetBytes)throw budgetError('projected-json',bytes,this.budgetBytes);target.push(item);}
    };
@@ -205,7 +204,7 @@ export class TrajectoryReader {
    attempted=true;
    const cached=this.entries.get(id);
    if(cached?.data&&cached.mark===mark&&!failure&&!force&&settled(summary.status)&&summary.lastModifiedTime)return cached.data;
-   let bytes=64;const deadline=this.client.now()+30000;
+   let bytes=64;const deadline=this.client.now()+120000;
    const check=()=>{assertCurrent();if(this.client.now()>deadline)throw new Error('会话统计分页读取超时');};
    const charge=item=>{bytes+=Buffer.byteLength(JSON.stringify(item))+1;if(bytes>this.budgetBytes)throw budgetError('projected-json',bytes,this.budgetBytes);};
    const metadataPages=new Set(),stepPages=new Set(),generators=[];let pageCount=0;

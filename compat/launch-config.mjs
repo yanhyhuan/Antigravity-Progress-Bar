@@ -104,6 +104,30 @@ export async function inspectHostArchive(appResourcesOrAsar) {
   return result;
 }
 
+function readLnkAnsiCstr(data, start, limit) {
+  let end = data.indexOf(0, start);
+  if (end === -1 || end > limit) end = limit;
+  return data.subarray(start, end).toString('latin1');
+}
+
+function readLnkUtf16Cstr(data, start, limit) {
+  const raw = data.subarray(start, limit);
+  let uend = raw.length;
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    if (raw[i] === 0 && raw[i + 1] === 0) { uend = i; break; }
+  }
+  return raw.subarray(0, uend).toString('utf16le');
+}
+
+function joinLnkPath(base, suffix) {
+  if (!base) return null;
+  if (!suffix) return base;
+  const trimmedSuffix = suffix.replace(/^[\\/]+/, '');
+  if (!trimmedSuffix) return base;
+  if (base.endsWith('\\') || base.endsWith('/')) return base + trimmedSuffix;
+  return `${base}\\${trimmedSuffix}`;
+}
+
 export function parseLnkBuffer(data) {
   if (!Buffer.isBuffer(data) || data.length < 76 || data.length > 1048576 || data.readUInt32LE(0) !== 0x4c) {
     return null;
@@ -124,24 +148,37 @@ export function parseLnkBuffer(data) {
     const infoHdrLen = data.readUInt32LE(pos + 4);
     const infoFlags = data.readUInt32LE(pos + 8);
     if (infoLen < 12 || pos + infoLen > data.length) return null;
+    const infoEnd = pos + infoLen;
     if ((infoFlags & 0x01) && infoLen >= 20) {
-      const lbOff = data.readUInt32LE(pos + 16);
-      if (lbOff > 0 && lbOff < infoLen) {
-        let end = data.indexOf(0, pos + lbOff);
-        if (end === -1 || end > pos + infoLen) end = pos + infoLen;
-        target = data.subarray(pos + lbOff, end).toString('latin1');
-      }
+      let localBase = null;
       if (infoHdrLen >= 0x24 && infoLen >= 32) {
         const ubOff = data.readUInt32LE(pos + 28);
         if (ubOff > 0 && ubOff < infoLen) {
-          const raw = data.subarray(pos + ubOff, pos + infoLen);
-          let uend = raw.length;
-          for (let i = 0; i + 1 < raw.length; i += 2) {
-            if (raw[i] === 0 && raw[i + 1] === 0) { uend = i; break; }
-          }
-          target = raw.subarray(0, uend).toString('utf16le');
+          localBase = readLnkUtf16Cstr(data, pos + ubOff, infoEnd) || null;
         }
       }
+      if (localBase === null) {
+        const lbOff = data.readUInt32LE(pos + 16);
+        if (lbOff > 0 && lbOff < infoLen) {
+          localBase = readLnkAnsiCstr(data, pos + lbOff, infoEnd) || null;
+        }
+      }
+
+      let commonSuffix = '';
+      if (infoHdrLen >= 0x24 && infoLen >= 36) {
+        const ucpsOff = data.readUInt32LE(pos + 32);
+        if (ucpsOff > 0 && ucpsOff < infoLen) {
+          commonSuffix = readLnkUtf16Cstr(data, pos + ucpsOff, infoEnd);
+        }
+      }
+      if (!commonSuffix && infoHdrLen >= 0x1c && infoLen >= 28) {
+        const cpsOff = data.readUInt32LE(pos + 24);
+        if (cpsOff > 0 && cpsOff < infoLen) {
+          commonSuffix = readLnkAnsiCstr(data, pos + cpsOff, infoEnd);
+        }
+      }
+
+      target = joinLnkPath(localBase, commonSuffix);
     }
     pos += infoLen;
   }
@@ -155,6 +192,20 @@ export function parseLnkBuffer(data) {
       if (pos + byteLen > data.length) return null;
       strings[key] = data.subarray(pos, pos + byteLen).toString(unicodeStr ? 'utf16le' : 'latin1');
       pos += byteLen;
+    }
+  }
+  if (!target) {
+    let extraPos = pos;
+    while (extraPos + 4 <= data.length) {
+      const blockSize = data.readUInt32LE(extraPos);
+      if (blockSize < 4 || extraPos + blockSize > data.length) break;
+      if (blockSize >= 788 && data.readUInt32LE(extraPos + 4) === 0xa0000001) {
+        const uni = readLnkUtf16Cstr(data, extraPos + 268, extraPos + 788);
+        const ansi = readLnkAnsiCstr(data, extraPos + 8, extraPos + 268);
+        target = uni || ansi || null;
+        if (target) break;
+      }
+      extraPos += blockSize;
     }
   }
   return { target, ...strings };
@@ -185,10 +236,11 @@ const PROXY_DESKTOP_SHORTCUT_NAMES = new Set([
 ]);
 
 export function isAntigravityDesktopShortcut(shortcutPath, info) {
-  if (!info || !info.target) return false;
+  const rawTarget = info?.target || info?.rel || '';
+  if (!info || !rawTarget) return false;
   const tokens = tokenizeArgs(info.args || '').map(t => stripQuotes(t).toLowerCase());
   if (tokens.some(t => t === '--ide' || t.startsWith('--ide='))) return false;
-  const targetName = win32.basename(info.target).toLowerCase();
+  const targetName = win32.basename(rawTarget).toLowerCase();
   if (targetName === 'antigravity.exe') return true;
   if (PROXY_LAUNCHER_TARGETS.has(targetName)) {
     const lnkName = win32.basename(shortcutPath).toLowerCase();
@@ -202,9 +254,10 @@ export function isAntigravityDesktopShortcut(shortcutPath, info) {
 }
 
 export function isAntigravityIdeShortcut(shortcutPath, info) {
-  if (!info || !info.target) return false;
+  const rawTarget = info?.target || info?.rel || '';
+  if (!info || !rawTarget) return false;
   const tokens = tokenizeArgs(info.args || '').map(t => stripQuotes(t).toLowerCase());
-  const targetName = win32.basename(info.target).toLowerCase();
+  const targetName = win32.basename(rawTarget).toLowerCase();
   if (targetName === 'antigravity ide.exe') return true;
   if (PROXY_LAUNCHER_TARGETS.has(targetName)) {
     if (tokens.some(t => t === '--ide' || t.startsWith('--ide='))) return true;

@@ -294,8 +294,8 @@ export function transcriptMetricsFromRows(rows,conversationId,{complete=true}={}
   if(promptTokens!==null){
    tokens.inputRequests++;
    cache.inputTokens+=promptTokens;cache.cachedTokens+=r;cache.cacheWriteTokens+=w;cache.uncachedTokens+=u;cache.outputTokens+=o??0;cache.measuredRequests++;
-   const ctx=contextMetrics({estimatedTokensUsed:promptTokens,maxContextTokens:null},{model:row.model,sampledAt:row.createdAt});
-   if(ctx)latestContext={...ctx,source:'Antigravity transcript metadata'};
+   const ctx=contextMetrics(null,{usage:{inputTokens:u,cacheReadTokens:r,cacheWriteTokens:w},model:row.model,sampledAt:row.createdAt,source:'Antigravity transcript metadata'});
+   if(ctx)latestContext=ctx;
   }else{
    tokens.missingInputRequests++;cache.missingRequests++;
   }

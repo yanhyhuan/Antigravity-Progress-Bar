@@ -80,7 +80,16 @@
       <article class="detail-card" id="context-card" role="tabpanel" tabindex="0" aria-labelledby="context-tab" hidden>
         <div class="card-heading"><span><svg class="icon"><use href="#gauge"/></svg><span data-i18n="context">Context window</span></span><span class="card-tag" id="context-model">—</span></div>
         <div class="context-hero-row"><strong id="context-summary">—</strong><span class="context-hero-meta"><span class="context-compaction-pill" id="context-compaction-pill" hidden></span><span id="context-tokens">—</span></span></div>
-        <div class="quota-track" role="progressbar" data-i18n-aria="context" id="context-track"><i id="context-fill"></i></div>
+        <div class="quota-track context-track" role="progressbar" data-i18n-aria="context" id="context-track"><i id="context-fill"></i><span class="context-segments" id="context-segments" hidden></span></div>
+        <div class="context-action-row"><button type="button" class="context-inspect-btn" id="panel-context-inspect" aria-expanded="false"><span data-i18n="inspectContext">Inspect</span><span class="inspect-chev" aria-hidden="true">›</span></button></div>
+        <section class="panel-context-inspector" id="panel-context-inspector" hidden>
+          <div class="ctx-status-line" id="panel-ctx-status" hidden></div>
+          <div class="ctx-breakdown" id="panel-ctx-breakdown" hidden></div>
+          <div class="ctx-drills" id="panel-ctx-drills" hidden></div>
+          <div class="ctx-trend-head"><span data-i18n="contextTrendTitle">Occupancy trend</span><span class="ctx-trend-meta" id="panel-ctx-trend-meta"></span></div>
+          <div class="ctx-trend-box" id="panel-ctx-trend-box"><div class="ctx-trend-empty" id="panel-ctx-trend-empty"></div></div>
+          <div class="ctx-comp-list" id="panel-ctx-comp-list" hidden></div>
+        </section>
         <div class="quota-spotlight-head" id="panel-active-group"><i class="spot-dot" aria-hidden="true"></i><strong class="spot-name" id="panel-group-name">—</strong><span class="pace-badge" id="panel-quota-pace" hidden><i class="pace-dot" aria-hidden="true"></i><span id="panel-quota-pace-text"></span></span></div>
         <div class="quota-details">
       <section class="quota-section" id="five-details" role="region" data-i18n-aria="five" aria-label="Five-hour quota">

@@ -5,7 +5,7 @@
     {
       "name": "antigravity-pulse",
       "displayName": "Antigravity Progress Bar",
-      "version": "0.9.20",
+      "version": "0.9.22",
       "description": "Token throughput, cache hit, context window, quota forecast, 24h hourly usage, CNY/USD cost dashboard, and Windows task completion notifications.",
       "logo": "https://raw.githubusercontent.com/yanhyhuan/Antigravity-Progress-Bar/main/assets/logo.svg",
       "category": "Developer Tools",
@@ -27,8 +27,8 @@
       "license": "MIT",
       "source": {
         "type": "archive",
-        "url": "https://github.com/yanhyhuan/Antigravity-Progress-Bar/releases/download/v0.9.20/antigrative-dashboard-0.9.20.zip",
-        "sha256": "07ae1e4ee8fda624c419b63cd2c061b2d4fd61d6b14c14a3401927b78b955f06"
+        "url": "https://github.com/yanhyhuan/Antigravity-Progress-Bar/releases/download/v0.9.22/antigrative-dashboard-0.9.22.zip",
+        "sha256": "680e9b7278f4e386579c0d988904fd14a3792920599553c1b0d4797145a2a838"
       }
     }
   ]

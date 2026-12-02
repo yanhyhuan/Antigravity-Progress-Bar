@@ -11,6 +11,9 @@ const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // binding so its older collector cannot answer the current widget's requests.
 const BINDING = '__agPulseRuntimeCallV4';
 const offline = message => ({ connection: 'offline', error: message, speed: null, groups: [] });
+const frameUrl = frame => typeof frame?.url === 'string'
+  ? (frame.url.includes('#') ? frame.url : frame.url + (typeof frame.urlFragment === 'string' ? frame.urlFragment : ''))
+  : '';
 
 export function validTarget(target, port) {
   try {
@@ -30,6 +33,7 @@ export function validatedInput(value) {
   if (value.usageOnly === true) result.usageOnly = true;
   if (value.usageScope === 'local' || value.usageScope === 'account') result.usageScope = value.usageScope;
   if (value.quotaRefresh === true) result.quotaRefresh = true;
+  if (value.includeComposition === true) result.includeComposition = true;
   if (typeof value.composerModel === 'string') {
     const composerModel = value.composerModel.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
     if (composerModel) result.composerModel = composerModel;
@@ -245,7 +249,7 @@ export class RuntimeUi {
       }
       else if (input.type === 'preferences' && this.preferences) {
         const value=input.input;
-        if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!['language','languageGuideDismissed','usageGuideDismissed','speedStyle','usageScope','stripMode'].includes(key)))throw new Error('Invalid preferences request');
+        if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!['language','languageGuideDismissed','usageGuideDismissed','speedStyle','usageScope','stripMode','barHidden','barPlacement'].includes(key)))throw new Error('Invalid preferences request');
         result=Object.keys(value).length?await this.preferences.set(value):await this.preferences.get();
       }
       else if (input.type === 'diagnostic' && ['boot', 'mounted', 'mount-error'].includes(input.input?.stage)) {
@@ -288,7 +292,7 @@ export class RuntimeUi {
       if(this.stopping||!await this.owns())throw new Error('Sidecar ownership changed');
       const frame = await connection.command('Page.getFrameTree'); connection.frameId = frame.frameTree?.frame?.id;
       if (!connection.frameId) throw new Error('Main renderer frame unavailable');
-      if(connection.ideWebview&&(connection.frameId!==target.expectedFrameId||frame.frameTree.frame.url!==target.expectedUrl||
+      if(connection.ideWebview&&(connection.frameId!==target.expectedFrameId||frameUrl(frame.frameTree.frame)!==target.expectedUrl||
         frame.frameTree.frame.parentId!==target.expectedParentId))throw new Error('IDE Agent frame changed during discovery');
       await connection.command('Page.enable');
       await connection.command('Runtime.enable');

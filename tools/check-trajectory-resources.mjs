@@ -30,7 +30,8 @@ const server=createServer(async(req,res)=>{
  }catch(e){res.destroy(e);}
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;
-const client=new AntigravityClient({onRpc:s=>telemetry.push(s),paths:()=>({log:'fixture'}),readLog:async()=>`listening on random port at ${port} for HTTP\n`,processes:async()=>[{ProcessId:42,CommandLine:'language_server --standalone --csrf_token=fixture',Ports:[port]}]});
+const client=new AntigravityClient({onRpc:s=>telemetry.push(s),paths:()=>({log:'fixture'}),readLog:async()=>`listening on random port at ${port} for HTTP\n`,processes:async()=>[{ProcessId:42,CommandLine:'language_server --standalone --csrf_token=fixture',Ports:[port]}],...(expectBudgetRejection?{maxRetainedBytes:8*1024*1024}:{})});
+if(expectBudgetRejection)client.reader.budgetBytes=8*1024*1024;
 global.gc?.();const before=process.memoryUsage();let peakHeap=before.heapUsed,peakRss=before.rss;
 const sample=setInterval(()=>{const m=process.memoryUsage();peakHeap=Math.max(peakHeap,m.heapUsed);peakRss=Math.max(peakRss,m.rss);},25);
 try{
@@ -40,7 +41,7 @@ try{
  assert.equal(m.requests,n);assert.equal(m.tps,100);assert.equal(m.cache.hitRate,.75);assert.equal(m.context.usedFraction,.04);assert.equal(m.counts.input,n*100);assert.equal(m.counts.output,n*200);
  assert.ok(!calls.some(c=>c.method==='GetCascadeTrajectory'));
  const bytes=telemetry.reduce((a,b)=>a+b.bytes,0),coldCalls=calls.length;telemetry.length=0;calls.length=0;await client.trajectory(id);assert.ok(calls.every(c=>c.method==='GetAllCascadeTrajectories'));
- const heapIncrease=peakHeap-before.heapUsed;assert.ok(heapIncrease<client.reader.budgetBytes*4+16*1024*1024,'Retained memory must remain within the declared engineering budget margin');
+ const heapIncrease=peakHeap-before.heapUsed;const heapMargin=Number.isFinite(client.reader.budgetBytes)?client.reader.budgetBytes*4+16*1024*1024:client.reader.cacheBudgetBytes*4+32*1024*1024;assert.ok(heapIncrease<heapMargin,'Retained memory must remain within the declared engineering budget margin');
  console.log(JSON.stringify({corpusMiB,requests:n,coldReadMs:Math.round(ms),receivedBytes:bytes,coldCalls,idleRepeatCalls:calls.length,serializedCacheBytes:client.reader.cachedBytes,heapBefore:before.heapUsed,sampledPeakHeap:peakHeap,sampledHeapIncrease:heapIncrease,sampledPeakRss:peakRss,runtimePeakRssKiB:process.resourceUsage().maxRSS,numericParity:true}));
 }catch(e){if(!expectBudgetRejection||!/内存预算|采集上限/.test(e.message))throw e;assert.equal(client.reader.entries.size,0);assert.equal(client.reader.cachedBytes,0);console.log(JSON.stringify({corpusMiB,requests:n,budgetRejected:true,error:e.message,cachedEntries:client.reader.entries.size,cachedBytes:client.reader.cachedBytes}));
 }finally{clearInterval(sample);server.closeAllConnections();await new Promise(r=>server.close(r));}

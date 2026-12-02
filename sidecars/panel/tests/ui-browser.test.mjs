@@ -288,6 +288,8 @@ test('font sync, scope switching and quota window reference render end-to-end in
     return {
       density: document.getElementById('ag-pulse-status-bar').dataset.density,
       contextTokens: sr.getElementById('context-tokens').textContent,
+      contextTokensTitle: sr.getElementById('context-tokens').getAttribute('title'),
+      contextChipTitle: sr.querySelector('[data-card="context"]').getAttribute('title'),
       fiveHidden: sr.getElementById('five-usage').hidden,
       fiveVal: sr.getElementById('five-usage-value').textContent,
       weekVal: sr.getElementById('week-usage-value').textContent,
@@ -295,6 +297,8 @@ test('font sync, scope switching and quota window reference render end-to-end in
   }`);
   assert.equal(quotaText.density, 'full');
   assert.ok(quotaText.contextTokens.endsWith('toks'), 'contextTokens should use plural toks: ' + quotaText.contextTokens);
+  assert.ok(quotaText.contextTokensTitle?.includes('API 实报') && quotaText.contextTokensTitle?.includes('宿主预估 100,000'), 'inline context tokens title should compare actual vs host estimate: ' + quotaText.contextTokensTitle);
+  assert.ok(quotaText.contextChipTitle?.includes('宿主预估 100K'), 'inline context chip title should include compact host estimate: ' + quotaText.contextChipTitle);
   assert.equal(quotaText.fiveHidden, false);
   assert.equal(quotaText.fiveVal, '81.1M toks (约 644.2M 满额)');
   assert.equal(quotaText.weekVal, '129.9M toks (约 216.2M 满额)');
@@ -863,6 +867,8 @@ test('font sync, scope switching and quota window reference render end-to-end in
     const card = document.getElementById('context-card');
     const contextRes = {
       rootFont: getComputedStyle(document.documentElement).fontFamily,
+      contextTokensTitle: document.getElementById('context-tokens').getAttribute('title'),
+      contextTabTitle: document.getElementById('context-tab').getAttribute('title'),
       fiveHidden: document.getElementById('five-usage').hidden,
       fiveVal: document.getElementById('five-usage-value').textContent,
       weekVal: document.getElementById('week-usage-value').textContent,
@@ -882,6 +888,8 @@ test('font sync, scope switching and quota window reference render end-to-end in
     };
   }`);
   assert.ok(panelCheck.rootFont.includes('Fira Code'), 'panel font should adopt theme.fontFamily: ' + panelCheck.rootFont);
+  assert.ok(panelCheck.contextTokensTitle?.includes('API 实报') && panelCheck.contextTokensTitle?.includes('宿主预估 100,000'), 'panel context tokens title should compare actual vs host estimate: ' + panelCheck.contextTokensTitle);
+  assert.ok(panelCheck.contextTabTitle?.includes('API 实报') && panelCheck.contextTabTitle?.includes('宿主预估 100,000'), 'panel context tab title should compare actual vs host estimate: ' + panelCheck.contextTabTitle);
   assert.equal(panelCheck.fiveHidden, false);
   assert.equal(panelCheck.fiveVal, '81.1M toks (约 644.2M 满额)');
   assert.equal(panelCheck.weekVal, '129.9M toks (约 216.2M 满额)');

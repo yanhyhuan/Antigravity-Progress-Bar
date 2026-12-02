@@ -5,12 +5,14 @@ import {CdpConnection} from '../compat/runtime-ui.mjs';
 import {decodeWebviewRemoteAuthority,parseSshRemoteAuthority} from '../sidecars/panel/ssh-remote.mjs';
 
 const GUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BOOTSTRAP_TOKEN_HASH=/^#t=[0-9a-fA-F]{16,128}$/;
 const LOOPBACK=new Set(['127.0.0.1','localhost','[::1]']);
 const WORKBENCH='/out/vs/code/electron-browser/workbench/workbench.html';
 const REMOTE_BRIDGE_PATH=/^\/(?:[^/\0\\]+\/)+?\.antigravity-ide-server\/(?:bin\/[a-z0-9._-]+|cli\/servers\/[a-z0-9._-]+\/server)\/extensions\/agy\/bridge\.js$/i;
 const MAX_TARGETS=128,MAX_WORKBENCHES=4,MAX_WRAPPERS=4,MAX_CONTEXTS=16,MAX_FRAMES=64;
 const EXPECTED_PARAMS={extensionView:'true',extensionVariant:'vs-code',useWebSocket:'true',platform:'electron'};
 const origin=u=>u.protocol+'//'+u.host;
+const frameUrl=frame=>typeof frame?.url==='string'?(frame.url.includes('#')?frame.url:frame.url+(typeof frame.urlFragment==='string'?frame.urlFragment:'')):'';
 function validWorkspaceUri(value){
   if(typeof value!=='string'||!value||value.length>2048||/[\0\r\n]/.test(value))return null;
   try{
@@ -37,7 +39,7 @@ function backendUrl(value){
   try{
     if(typeof value!=='string'||value.length>8192)return null;
     const u=new URL(value);
-    if(!['http:','https:'].includes(u.protocol)||!LOOPBACK.has(u.hostname)||!u.port||u.username||u.password||u.hash)return null;
+    if(!['http:','https:'].includes(u.protocol)||!LOOPBACK.has(u.hostname)||!u.port||u.username||u.password||(u.hash&&!BOOTSTRAP_TOKEN_HASH.test(u.hash)))return null;
     if(u.pathname!=='/'&&!/^\/c\/[0-9a-f-]+\/?$/i.test(u.pathname))return null;
     if(u.pathname!=='/'&&!GUID.test(u.pathname.split('/')[2]||''))return null;
     for(const [key,value]of Object.entries(EXPECTED_PARAMS))if(u.searchParams.getAll(key).length!==1||u.searchParams.get(key)!==value)return null;
@@ -172,7 +174,8 @@ export async function discoverIdeWebviews({targets,workbenches,port,connect=(url
           try{
             childConnection=connect(raw.webSocketDebuggerUrl,{timeout:remaining()});await childConnection.open();remaining();
             const child=(await childConnection.command('Page.getFrameTree')).frameTree?.frame;
-            if(child?.id!==raw.id||child.parentId!==context.auxData.frameId||child.url!==raw.url)continue;
+            const childUrl=frameUrl(child);
+            if(child?.id!==raw.id||child.parentId!==context.auxData.frameId||childUrl!==raw.url)continue;
             remaining();const owner=await connection.command('DOM.getFrameOwner',{frameId:child.id});
             if(!Number.isSafeInteger(owner.backendNodeId)||owner.backendNodeId<1)continue;
             remaining();const element=(await connection.command('DOM.describeNode',{backendNodeId:owner.backendNodeId,depth:0})).node;
@@ -184,7 +187,7 @@ export async function discoverIdeWebviews({targets,workbenches,port,connect=(url
               ideWebview:true,
               expectedFrameId:child.id,
               expectedParentId:context.auxData.frameId,
-              expectedUrl:child.url,
+              expectedUrl:childUrl,
               workbenchId:proof.workbench.id,
               ...(remoteAuthority?{remoteAuthority,backendPort}:{}),
               ...(workspaceUri?{workspaceUri}:{}),

@@ -250,8 +250,16 @@ test('loopback HTTPS Connect-RPC fallback uses node:https with rejectUnauthorize
   capturedOpts=options;
   const req=new EventEmitter();req.setTimeout=()=>req;req.destroy=()=>{req.emit('close');return req;};
   req.end=()=>queueMicrotask(()=>{
-   const res=new EventEmitter();res.statusCode=200;res.setEncoding=()=>res;
-   onResponse(res);res.emit('data','{"tlsOk":true}');res.emit('end');
+   const res=new EventEmitter();res.statusCode=200;res.setEncoding=()=>res;res.destroy=()=>res;
+   onResponse(res);
+   if(options.path.endsWith('/StreamAgentStateUpdates')){
+    const frame=Buffer.from(JSON.stringify({update:{contextWindowUsage:{tokenGroups:[]}}}));
+    const header=Buffer.alloc(5);header.writeUInt32BE(frame.length,1);
+    res.emit('data',Buffer.concat([header,frame]));
+   }else{
+    res.emit('data','{"tlsOk":true}');
+   }
+   res.emit('end');
    req.emit('close');
   });
   return req;
@@ -271,6 +279,10 @@ test('loopback HTTPS Connect-RPC fallback uses node:https with rejectUnauthorize
  assert.equal(capturedOpts.rejectUnauthorized,false);
  assert.equal(capturedOpts.agent,false);
  assert.equal(capturedOpts.headers['x-codeium-csrf-token'],'tls-env-tok');
+ assert.deepEqual(await httpsClient.getTokenBase(),{tlsOk:true});
+ assert.ok(capturedOpts.path.endsWith('/GetTokenBase'));
+ assert.ok((await httpsClient.streamAgentStateOnce('conversation')).update.contextWindowUsage);
+ assert.ok(capturedOpts.path.endsWith('/StreamAgentStateUpdates'));
 });
 
 test('verified sidecar-env endpoint treats single-RPC HTTP 403 as restricted without invalidating endpoint',async t=>{

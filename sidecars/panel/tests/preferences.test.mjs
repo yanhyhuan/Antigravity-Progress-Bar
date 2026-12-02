@@ -185,3 +185,63 @@ test('stripMode persists independently, defaults to full and validates choices',
   fail=true;await ctrl.choose('minimal');assert.equal(ctrl.mode,'minimal');assert.equal(ctrl.error,true);
   ctrl.dispose();
 });
+
+test('barHidden and barPlacement persist independently, validate strictly, and migrate legacy stripMode',async t=>{
+  const {file,store}=await fixture(t);
+  const language=create(null);
+  assert.deepEqual(language.normalizeBarHidden(undefined),[]);
+  assert.deepEqual(language.normalizeBarHidden(undefined,'minimal'),['speed','cache']);
+  assert.deepEqual(language.normalizeBarHidden(['cache','speed','context','speed']),['speed','cache']);
+  assert.deepEqual(language.normalizeBarHidden('["speed"]'),['speed']);
+  assert.equal(language.normalizeBarPlacement(undefined),'inline');
+  assert.equal(language.normalizeBarPlacement('footer'),'footer');
+  assert.equal(language.normalizeBarPlacement('top'),'inline');
+
+  await store.set({barHidden:['cache','speed'],barPlacement:'footer'});
+  let saved=await new PreferencesStore({file}).get();
+  assert.deepEqual(saved.barHidden,['speed','cache'],'canonical order preserved');
+  assert.equal(saved.barPlacement,'footer');
+  await store.set({barHidden:[]});
+  saved=await new PreferencesStore({file}).get();
+  assert.deepEqual(saved.barHidden,[]);
+  assert.equal(saved.barPlacement,'footer');
+
+  for(const bad of [
+    {barHidden:['context']},
+    {barHidden:['speed','speed']},
+    {barHidden:'speed'},
+    {barHidden:null},
+    {barPlacement:'top'},
+    {barPlacement:null},
+    {barPlacement:'footer',extra:'x'},
+  ])await assert.rejects(store.set(bad));
+
+  // Legacy stripMode='minimal' maps to ['speed','cache'] until barHidden is explicitly stored
+  let revision=1,fail=false;
+  const hiddenCtrl=language.connectBarHidden({
+    initial:null,legacyStripMode:'minimal',
+    write:async input=>{if(fail)throw Error('io');return {language:null,barHidden:input.barHidden,revision:++revision};},
+  });
+  assert.deepEqual(hiddenCtrl.hidden,['speed','cache']);
+  hiddenCtrl.sync({language:null,stripMode:'minimal',revision:1});
+  assert.deepEqual(hiddenCtrl.hidden,['speed','cache']);
+  await hiddenCtrl.toggle('speed');
+  assert.deepEqual(hiddenCtrl.hidden,['cache']);
+  assert.equal(hiddenCtrl.error,false);
+  hiddenCtrl.sync({language:null,barHidden:['speed','cache'],revision:1});
+  assert.deepEqual(hiddenCtrl.hidden,['cache'],'stale poll must not undo newer toggle');
+  fail=true;
+  await hiddenCtrl.toggle('cache');
+  assert.deepEqual(hiddenCtrl.hidden,[]);
+  assert.equal(hiddenCtrl.error,true);
+  hiddenCtrl.dispose();
+
+  const placeCtrl=language.connectBarPlacement({
+    initial:'inline',
+    write:async input=>({language:null,barPlacement:input.barPlacement,revision:++revision}),
+  });
+  assert.equal(placeCtrl.placement,'inline');
+  await placeCtrl.choose('footer');
+  assert.equal(placeCtrl.placement,'footer');
+  placeCtrl.dispose();
+});

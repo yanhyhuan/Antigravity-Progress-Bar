@@ -135,12 +135,12 @@ test('foreground MetricsStore snapshot remains responsive during another convers
  const {root,ledger}=await fixture(t),file=join(root,'foreground-job.sqlite');job(file,[row('background')]);
  let release,started;const gate=new Promise(resolve=>{release=resolve;}),entered=new Promise(resolve=>{started=resolve;});
  const diskJob=ledger.diskJob.bind(ledger);ledger.diskJob=async(input,options)=>{if(input.action==='merge'&&input.jobDb===file){started();await gate;}return diskJob(input,options);};
- const raw={trajectory:{cascadeId:other,steps:[],generatorMetadata:[{chatModel:{modelDisplayName:'Fixture',streamingDuration:'2s',usage:{messageId:'foreground',inputTokens:100,cacheReadTokens:400,outputTokens:100,responseOutputTokens:100,apiProvider:'API_PROVIDER_GOOGLE_GEMINI'},chatStartMetadata:{createdAt:'2026-10-30T01:00:00Z',contextWindowMetadata:{estimatedTokensUsed:12,maxContextTokens:100}}}}]}};
+ const raw={trajectory:{cascadeId:other,steps:[],generatorMetadata:[{chatModel:{modelDisplayName:'Fixture',streamingDuration:'2s',usage:{messageId:'foreground',inputTokens:100,cacheReadTokens:400,outputTokens:100,responseOutputTokens:100,apiProvider:'API_PROVIDER_GOOGLE_GEMINI'},chatStartMetadata:{createdAt:'2026-10-30T01:00:00Z',contextWindowMetadata:{estimatedTokensUsed:600,maxContextTokens:1000}}}}]}};
  const client={discover:async()=>({pid:1}),trajectory:async()=>raw};
  const store=new MetricsStore(client,{history:{load:async()=>null,save:async()=>({savedAt:'2026-10-30T01:00:00Z'})},transcripts:null,onTrajectory:(account,conversation,value)=>ledger.ingest(account,conversation,value)});
  store.identity=scope;store.serverPid=1;store.refreshQuota=async()=>{store.quota=[];};t.after(()=>store.dispose());
  const background=ledger.ingestDisk(scope,id,file);await entered;
- try{const snapshot=await Promise.race([store.snapshot({conversationId:other,force:true}),wait(1500).then(()=>{throw Error('Foreground snapshot waited for unrelated background import');})]);assert.equal(snapshot.speed.tps,50);assert.equal(snapshot.speed.context.usedFraction,.12);}
+ try{const snapshot=await Promise.race([store.snapshot({conversationId:other,force:true}),wait(1500).then(()=>{throw Error('Foreground snapshot waited for unrelated background import');})]);assert.equal(snapshot.speed.tps,50);assert.equal(snapshot.speed.context.usedFraction,.5);assert.equal(snapshot.speed.context.hostEstimatedTokens,600);}
  finally{release();}
  await background;await ledger.queue;const total=await summary(ledger);assert.equal(total.requests,2);assert.equal(total.totalTokens,1200);
 });

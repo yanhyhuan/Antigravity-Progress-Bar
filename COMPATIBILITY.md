@@ -55,6 +55,10 @@ Python 3.10+ 仅用于生命周期，无 pip 依赖；后台使用宿主 Node，
 
 2026-11-01 / **v0.8.17（Issue #27）**：Windows App 与 IDE 共用本机端口发现，排除 TUN 产生的伪监听行；备用查询兼容报告中的 `State: 0`，同时验证 PID、环回／通配地址、未连接远端及有效端口，拒绝 `Bound`、`Closed` 等状态。HTTP 日志与 renderer 端口只作为补查提示，不能代替进程归属证明；最新端口缺失时，不再被其他监听端口或复用的旧端口掩盖。正常路径保留 netstat，异常路径一次批量 PowerShell 查询，沿用超时、输出上限及客户端退避。本地合成回归与真实 Windows netstat／CIM 检查通过，已安装代码成功发现 App 接口并取得 `GetUserStatus` 响应；宿主停在登录引导页，未完成登录后控件验收。报告者的 TUN `State: 0` 原始环境仍需其复测。
 
+2026-12-02 / **v0.9.22**　活跃对话的前台统计取消 8 MiB 上限，非活跃缓存仍限制为 32 MiB。大轨迹请求的空闲超时为 60 秒，默认总时限为 120 秒。Windows 升级旧版用量索引时，在同一事务内重建派生表和索引，并记录时区与 `3-hours-v1` 版本。原始账本继续用于生成账号、日期和小时统计。
+
+2026-12-02 / **v0.9.21**　上下文卡和侧面板可按需查看 Token 构成与占用趋势。主输入框支持行内、底行两种位置，可单独隐藏速度和缓存。旧版极简设置会迁移为只显示上下文。奶龙沿用输入框边缘定位。独立 IDE 支持 2.9+ 的启动片段，Windows 快捷方式支持基路径与相对后缀的组合。
+
 2026-11-19 / **v0.9.7（Neon 彩蛋版）**：在 `compat/inline-widget.cjs` 新增 **Neon（氖龙）毛绒玩偶交互彩蛋**：切换到含 Neon 的模型时，通过独立 Shadow DOM 裁剪舞台在会话栏外框右上角弹出内联双帧毛绒 WebP（约 `10.8 KB`，零外链、零宿主样式侵入），支持定制 `✦ 氖龙` 微磨砂气泡、按住摸头揉捏与阻尼果冻回弹、单击切换「缩回偷看 / 坐出来」（`localStorage` 持久化）、近场歪头、打字节奏陪伴及深色霓虹紫轮廓光；碰撞避让仅针对真实浮动/固定控件（忽略滚动消息区内的普通链接与按钮），并在窄窗、子代理及用量弹窗打开时自动安全隐藏。
 
 2026-11-19 / **v0.9.6**：完善 **macOS Antigravity Desktop 2.33.0+** 启动与恢复体验：`manage.py install` 与运行中 sidecar 自动创建并自愈用户自有启动器 `~/Applications/Antigravity (Dashboard).app`（保留 `/Applications/Antigravity.app` 原签名与公证、复制图标、设置 `LSUIElement`，且在旧进程未开调试端口时弹窗支持一键退出重开）；`manage.py launch` 新增运行中实例检测、`--restart` 优雅重开、优先通过 `/usr/bin/open -a` 启动、自动复用已保存的 `appResources`/`profile`，并提供已安装目录兜底命令 `compat/launch_config.py launch`。
@@ -68,7 +72,7 @@ Python 3.10+ 仅用于生命周期，无 pip 依赖；后台使用宿主 Node，
 
 2026-11-17 / **v0.9.1**：项目维护与 App 更新源迁移至 `ATtacK030130/antigrative-dashboard`（保留原有 IDE 扩展标识 `you-should-know-me.antigrative-dashboard-ide` 与本地数据目录）。新增像素猫 / 简约速度卡样式切换、额度消耗速率状态与重置前余量线性预测、当前额度周期实测用量参考、Token 用量「本机全部 / 当前账号」范围切换、以及跟随宿主 Appearance 字体的 `--pulse-font` / `--pulse-font-mono` 同步。已在 Windows 11 本机 **Antigravity Desktop 2.32.2** 通过宿主资源/SDK 检查与插件挂载（`v0.9.1`），并完成 Node 482/483（1 skip）、IDE 67/67、Python 95/95（1 skip）及 Edge CDP 端到端浏览器测试。
 
-专用包为 `antigrative-dashboard-ide-0.9.20.vsix`，安装入口与桌面 App 独立。
+专用包为 `antigrative-dashboard-ide-0.9.22.vsix`，安装入口与桌面 App 独立。
 Windows 11 / IDE 2.5.5（VS Code base 1.107.0）已用真实对话验证速率、缓存、上下文、重启历史恢复和窄宽布局。IDE 2.6.0 的控件挂载和真实对话数据已由用户验收；Linux/macOS 的登录后 IDE 界面仍待实机验证。
 Linux/macOS 的 IDE 进程筛选、端口归属、安装打包和 Trusted Types 浏览器 fixture 纳入 CI；登录后的 IDE GUI 仍待实机验收。
 当前仅支持默认用户 profile；私有 Preact/DOM 或 RPC 变化可能需要适配，不能保证未来 IDE 版本无需维护。
@@ -103,8 +107,8 @@ Linux/macOS：`python3 manage.py install` / `sh install.sh`。
 
 ## 上下文数值的含义
 
-最近一次 chat model 的 `chatStartMetadata.contextWindowMetadata` 中，`estimatedTokensUsed` 是宿主估计，`maxContextTokens` 是该请求容量。已用 = used/max，剩余不小于零。
-这是请求开始时的采样，非会话累计 Token，非实时流式计数。悬停卡明确注明来源、采样模型和历史恢复时间。没有容量就不显示百分比，不通过模型名称猜容量；新模型没有元数据就不沿用旧模型窗口。超过容量的估计显示真实比例并提示，进度环最大填满。压缩后允许下降。
+分母取最近一次 chat model 的 `chatStartMetadata.contextWindowMetadata.maxContextTokens`（宿主真实上限，与自动压缩参考线一致）。分子优先取该请求已完成后的 API 实报 Prompt Token（`usage.inputTokens + cacheReadTokens + cacheWriteTokens`），仅在请求尚在进行中、未返回有效输入用量或遇到空/0 异常记录时，回退到宿主请求前本地预估 `estimatedTokensUsed`；存在宿主预估值时会在悬停提示（Tooltip）中保留对照。
+这是最近单次请求的上下文窗口占用，非会话累计 Token，非实时流式计数。没有宿主容量就不显示百分比，不通过模型名称猜容量；新模型没有元数据就不沿用旧模型窗口。超过容量的值显示真实比例，进度环最大填满。压缩后允许下降。
 
 ## 更新与失败恢复
 

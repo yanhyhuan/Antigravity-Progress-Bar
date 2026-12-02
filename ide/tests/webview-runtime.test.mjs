@@ -48,9 +48,21 @@ test('proved nested frame receives exact-url guarded source without a persistent
 });
 
 test('nested attachment rejects changed frame, parent or URL before exposing bindings',async t=>{
- for(const [field,value]of [['id','another-frame'],['parentId','other-wrapper'],['url',url.replace('/c/','/artifact/')],['url',url+'&changed=true']])await t.test(field+':'+value,async()=>{
+ for(const [field,value]of [['id','another-frame'],['parentId','other-wrapper'],['url',url.replace('/c/','/artifact/')],['url',url+'&changed=true'],['urlFragment','#untrusted']])await t.test(field+':'+value,async()=>{
   const f=fixture();f.state.frame[field]=value;await assert.rejects(f.ui.attach(f.state.targets[0]),/frame changed/);const c=f.connections[0];assert.equal(c.closed,true);assert.equal(c.calls.some(x=>x.method==='Runtime.addBinding'),false);assert.equal(c.calls.some(x=>x.params.expression?.includes('nested-widget')),false);
  });
+});
+
+test('nested attachment aligns split CDP frame.url + urlFragment with expectedUrl',async t=>{
+ const tokenHash='#t=0123456789abcdef0123456789abcdef';
+ const fullUrl=url+tokenHash;
+ const f=fixture();t.after(()=>f.ui.stop());
+ f.state.targets=[{...nestedTarget(),url:fullUrl,expectedUrl:fullUrl}];
+ f.state.frame={id:'agent-frame',parentId:'wrapper-frame',url,urlFragment:tokenHash};
+ await f.ui.tick();
+ const c=f.connections[0];
+ assert.equal(f.ui.health.state,'mounted');
+ assert.ok(c.guardedSource.includes(JSON.stringify(fullUrl)));
 });
 
 test('isolated worlds, another frame and another origin cannot request metrics or preferences',async t=>{

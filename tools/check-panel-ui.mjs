@@ -16,15 +16,25 @@ const html=panelPageSource();
 const code=panelAppSource(),requests=[],errors=[],results=[];
 const id='11111111-1111-1111-1111-111111111111';
 let prefs={language:'en',revision:1},metricsCalls=0,failMetrics=false,rate=38.7,collectionFixture=null;
+let compositionReads=0;
+const contextComposition={available:true,conversationId:id,groups:[
+ {id:'chatMessages',tokens:18000},{id:'skills',tokens:2000}
+],drilldowns:[]};
 const transcriptSample={version:1,status:'ready',complete:true,userTokens:100,assistantTokens:200,toolTokens:50,systemTokens:10,totalTokens:360,matchedSteps:4,compactionMarkers:1,imageSteps:0};
-const sample=()=>({connection:'live',serverTime:new Date().toISOString(),quotaUpdatedAt:new Date().toISOString(),preferences:prefs,groups:[{id:'gemini',name:'Gemini',windows:{'5h':{available:true,remaining:.8,resetAt:new Date(Date.now()+3600000).toISOString()},weekly:{available:true,remaining:.75,resetAt:new Date(Date.now()+86400000).toISOString()}}}],speed:{transcriptStats:transcriptSample,...trajectoryMetrics({trajectory:{cascadeId:id,steps:[{type:'USER_INPUT'}],generatorMetadata:Array.from({length:23},(_,i)=>({chatModel:{modelDisplayName:'Gemini 3.8 Flash',streamingDuration:(100/rate)+'s',timeToFirstToken:'1.2s',usage:{messageId:'fixture-'+i,inputTokens:100,cacheReadTokens:300,outputTokens:100,responseOutputTokens:100,cacheWriteTokens:0,apiProvider:'API_PROVIDER_GOOGLE_GEMINI'},chatStartMetadata:{contextWindowMetadata:{estimatedTokensUsed:20000,maxContextTokens:100000}}}}))}})}});
+const sample=()=>({connection:'live',serverTime:new Date().toISOString(),quotaUpdatedAt:new Date().toISOString(),preferences:prefs,groups:[{id:'gemini',name:'Gemini',windows:{'5h':{available:true,remaining:.8,resetAt:new Date(Date.now()+3600000).toISOString()},weekly:{available:true,remaining:.75,resetAt:new Date(Date.now()+86400000).toISOString()}}}],speed:{transcriptStats:transcriptSample,...trajectoryMetrics({trajectory:{cascadeId:id,steps:[{type:'USER_INPUT'}],generatorMetadata:Array.from({length:23},(_,i)=>({chatModel:{modelDisplayName:'Gemini 3.8 Flash',streamingDuration:(100/rate)+'s',timeToFirstToken:'1.2s',usage:{messageId:'fixture-'+i,inputTokens:5000,cacheReadTokens:15000,outputTokens:100,responseOutputTokens:100,cacheWriteTokens:0,apiProvider:'API_PROVIDER_GOOGLE_GEMINI'},chatStartMetadata:{contextWindowMetadata:{estimatedTokensUsed:26000,maxContextTokens:100000}}}}))}})}});
 const server=createServer(async(req,res)=>{
  const url=new URL(req.url,'http://localhost'),path=url.pathname;requests.push(path);
  if(path==='/api/metrics'||path==='/api/preferences'){
   res.setHeader('Access-Control-Allow-Origin','*');res.setHeader('Access-Control-Allow-Headers','Content-Type');res.setHeader('Access-Control-Allow-Methods','GET,POST,OPTIONS');
   if(req.method==='OPTIONS'){res.end();return;}
   res.setHeader('Content-Type','application/json');
-  if(path==='/api/metrics'){metricsCalls++;res.statusCode=failMetrics?503:200;const snapshot=sample();if(collectionFixture){snapshot.collection=collectionFixture;if(collectionFixture.freshness==='unavailable')snapshot.speed=null;}res.end(JSON.stringify(failMetrics?{error:'Fixture unavailable'}:snapshot));return;}
+  if(path==='/api/metrics'){
+   metricsCalls++;res.statusCode=failMetrics?503:200;
+   const snapshot=sample();
+   if(url.searchParams.get('includeComposition')==='1'){compositionReads++;snapshot.contextComposition=contextComposition;}
+   if(collectionFixture){snapshot.collection=collectionFixture;if(collectionFixture.freshness==='unavailable')snapshot.speed=null;}
+   res.end(JSON.stringify(failMetrics?{error:'Fixture unavailable'}:snapshot));return;
+  }
   if(req.method==='POST'){let text='';for await(const chunk of req)text+=chunk;prefs={...prefs,...JSON.parse(text),revision:prefs.revision+1};}
   res.end(JSON.stringify(prefs));return;
  }
@@ -51,6 +61,7 @@ const browser=await chromium.launch(process.platform==='win32'&&!process.env.CI?
 try{
  for(const mode of ['deferred','early-classic','opaque-iframe']){
   prefs={language:'en',revision:1};rate=38.7;
+  const previousCompositionReads=compositionReads;
   const page=await browser.newPage();page.on('pageerror',e=>errors.push(e.message));
   await page.goto(base+(mode==='opaque-iframe'?'/frame':mode==='early-classic'?'/?sync':''));
   const view=mode==='opaque-iframe'?page.frameLocator('iframe'):page;
@@ -77,6 +88,13 @@ try{
   await view.locator('#speed-tab').focus();await page.keyboard.press('ArrowRight');assert.equal(await view.locator('#cache-tab').getAttribute('aria-selected'),'true');
   await page.keyboard.press('End');assert.equal(await view.locator('#context-tab').getAttribute('aria-selected'),'true');
   assert.equal(await view.locator('#context-card').evaluate(e=>e.scrollHeight<=e.clientHeight+1),true,'Compact context/quota details fit cleanly inside the 580px frame');
+  assert.equal(compositionReads,previousCompositionReads,'regular polling does not fetch the breakdown');
+  await view.locator('#panel-context-inspect').click();
+  await view.locator('#panel-ctx-breakdown .ctx-cat-name').filter({hasText:'Messages'}).waitFor();
+  assert.equal(compositionReads,previousCompositionReads+1);
+  assert.equal(await view.locator('#context-segments i').count(),2);
+  await view.locator('#panel-context-inspect').click();
+  assert.equal(await view.locator('#panel-context-inspector').isHidden(),true);
   await view.locator('.widget').evaluate(e=>{e.style.height='340px';});
   await view.locator('#context-card').evaluate(e=>{e.scrollTop=60;});
   await view.locator('#cache-tab').click();await view.locator('#context-tab').click();assert.ok(await view.locator('#context-card').evaluate(e=>e.scrollTop)>0,'Long/constrained details preserve scroll inside the stable frame');
@@ -108,7 +126,7 @@ try{
   await view.locator('#strip-model').filter({hasText:'上次完整统计'}).waitFor();assert.equal(await view.locator('#strip-tps').textContent(),'51.2');
   collectionFixture=null;await view.locator('#refresh-button').click();await view.locator('#strip-model').filter({hasText:'Gemini'}).waitFor();
   const installed=await view.locator('html').evaluate(()=>window.__agPulsePanelInstalled);assert.equal(installed,true);
-  results.push({mode,tokens:true,context:true,language:true,manualRefresh:true});await page.close();
+  results.push({mode,tokens:true,context:true,contextComposition:true,language:true,manualRefresh:true});await page.close();
  }
  for(const width of [280,360,440]){
   const page=await browser.newPage({viewport:{width,height:800}});page.on('pageerror',e=>errors.push(e.message));prefs={language:'en',revision:1};

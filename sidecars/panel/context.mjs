@@ -1,6 +1,10 @@
 // The current request's host-reported capacity is the occupancy denominator.
-// Provider specifications are separately sourced references, never overrides.
+// Prefer API-reported prompt tokens (input + cache read + cache write) as the
+// numerator when available; fall back to the host pre-request estimate only
+// before usage arrives. Provider specifications stay separate references.
 const count=value=>(typeof value==='number'||typeof value==='string'&&/^\d+$/.test(value))&&Number.isSafeInteger(Number(value))&&Number(value)>=0?Number(value):null;
+const ACTUAL_SOURCES=new Set(['Antigravity request usage','Antigravity transcript metadata']);
+const HOST_ESTIMATE_SOURCE='Antigravity context window metadata';
 const aliases=new Map([
  ['model_placeholder_m318','Gemini 3.8 Flash (High)'],
  ['model_placeholder_m319','Gemini 3.8 Flash (Medium)'],
@@ -74,10 +78,16 @@ export function modelCompressionLimit(_model){
  // provider's capacity nor the host's maxContextTokens proves a trigger value.
  return null;
 }
-export function contextMetrics(metadata,{model=null,sampledAt=null}={}){
- if(!metadata||typeof metadata!=='object'||Array.isArray(metadata))return null;
- const usedTokens=count(metadata.estimatedTokensUsed),rawMax=count(metadata.maxContextTokens);
- if(usedTokens===null)return null;
+export function actualPromptTokens(usage){
+ if(!usage||typeof usage!=='object'||Array.isArray(usage))return null;
+ const input=count(usage.inputTokens);
+ if(input===null)return null;
+ const read=usage.cacheReadTokens===undefined?0:count(usage.cacheReadTokens);
+ const write=usage.cacheWriteTokens===undefined?0:count(usage.cacheWriteTokens);
+ if(read===null||write===null)return null;
+ return count(input+read+write);
+}
+function buildContext({usedTokens,rawMax,hostEstimatedTokens,model,sampledAt,source,estimated}){
  const maxTokens=rawMax>0?rawMax:null,reference=modelContextReference(model);
  return {
   usedTokens,maxTokens,remainingTokens:maxTokens===null?null:Math.max(0,maxTokens-usedTokens),
@@ -90,12 +100,30 @@ export function contextMetrics(metadata,{model=null,sampledAt=null}={}){
   compressionLimit:null,compressionFraction:null,compressionSource:null,
   model:formatModelName(model),
   sampledAt:typeof sampledAt==='string'&&Number.isFinite(Date.parse(sampledAt))?new Date(sampledAt).toISOString():null,
-  source:'Antigravity context window metadata',estimated:true,
+  source,estimated,hostEstimatedTokens,
  };
+}
+export function contextMetrics(metadata,{model=null,sampledAt=null,usage=null,source=null}={}){
+ const meta=metadata&&typeof metadata==='object'&&!Array.isArray(metadata)?metadata:null;
+ const hostEstimatedTokens=meta?count(meta.estimatedTokensUsed):null;
+ const rawMax=meta?count(meta.maxContextTokens):null;
+ const actual=actualPromptTokens(usage);
+ // A zero-input tool follow-up or empty failed attempt must not wipe an active
+ // conversation's occupancy down to zero when the host estimate is positive.
+ const useActual=actual!==null&&(actual>0||!(hostEstimatedTokens>0));
+ const usedTokens=useActual?actual:hostEstimatedTokens;
+ if(usedTokens===null)return null;
+ const resolvedSource=useActual?(ACTUAL_SOURCES.has(source)?source:'Antigravity request usage'):HOST_ESTIMATE_SOURCE;
+ return buildContext({usedTokens,rawMax,hostEstimatedTokens,model,sampledAt,source:resolvedSource,estimated:!useActual});
 }
 export function safeContext(value){
  if(!value||typeof value!=='object'||Array.isArray(value))return null;
+ const usedTokens=count(value.usedTokens);
+ if(usedTokens===null)return null;
+ const actual=value.estimated===false;
+ const source=actual?(ACTUAL_SOURCES.has(value.source)?value.source:'Antigravity request usage'):HOST_ESTIMATE_SOURCE;
+ const hostEstimatedTokens=count(value.hostEstimatedTokens)??(actual?null:usedTokens);
  // Recalculate all derived fields and provider references. Never trust ratios,
  // arbitrary source URLs, unsupported limits or additional saved properties.
- return contextMetrics({estimatedTokensUsed:value.usedTokens,maxContextTokens:value.maxTokens},{model:value.model,sampledAt:value.sampledAt});
+ return buildContext({usedTokens,rawMax:count(value.maxTokens),hostEstimatedTokens,model:value.model,sampledAt:value.sampledAt,source,estimated:!actual});
 }

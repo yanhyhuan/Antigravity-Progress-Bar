@@ -31,7 +31,7 @@ test('cache coverage regression does not freeze new token output, steps or conte
   assert.equal(updated.tokens.outputTokens,400);assert.equal(updated.tokens.totalTokens,4400);
   assert.equal(updated.tokens.uncachedTokens,4000,'Missing cache-provider eligibility cannot discard normalized input');
   assert.equal(updated.cache.measuredRequests,3);assert.equal(updated.cacheRestoredFromHistory,true);
-  assert.equal(updated.restoredFromHistory,false);assert.equal(updated.context.usedTokens,123);
+  assert.equal(updated.restoredFromHistory,false);assert.equal(updated.context.usedTokens,1000);assert.equal(updated.context.hostEstimatedTokens,123);assert.equal(updated.context.maxTokens,1000);
   const offline=(await new MetricsStore(client(async()=>{throw Error('offline');}),{history:new SessionHistory(history.directory)}).snapshot({conversationId:id})).speed;
   assert.equal(offline.tokens.outputTokens,400);assert.equal(offline.cacheRestoredFromHistory,true);
   response=raw(5);const recovered=(await store.snapshot({conversationId:id,force:true})).speed;

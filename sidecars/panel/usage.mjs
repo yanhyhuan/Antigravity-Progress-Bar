@@ -270,7 +270,7 @@ export class UsageLedger{
     const cancel=new SharedArrayBuffer(4),flag=new Int32Array(cancel);
     return new Promise((resolve,reject)=>{
       if(isCurrent()!==true){resolve(null);return;}
-      const worker=new Worker(new URL('./usage-disk-worker.mjs',import.meta.url),{workerData:{...input,cancel},resourceLimits:{maxOldGenerationSizeMb:64,maxYoungGenerationSizeMb:8}});
+      const worker=new Worker(new URL('./usage-disk-worker.mjs',import.meta.url),{workerData:{...input,cancel},resourceLimits:{maxOldGenerationSizeMb:128,maxYoungGenerationSizeMb:16}});
       let result=null,settled=false,workerError=null;
       const timer=setInterval(()=>{if(isCurrent()!==true){Atomics.store(flag,0,1);void worker.terminate();}},100);timer.unref();
       const done=(error,value)=>{if(settled)return;settled=true;clearInterval(timer);error?reject(error):resolve(value);};

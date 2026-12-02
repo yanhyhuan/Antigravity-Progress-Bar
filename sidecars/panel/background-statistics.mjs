@@ -4,15 +4,15 @@ import {mkdir,mkdtemp,rm,lstat,readdir} from 'node:fs/promises';
 import {join,resolve,dirname,basename} from 'node:path';
 const GUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i,HASH=/^[a-f0-9]{64}$/;
 export class BackgroundStatistics {
- constructor({directory,onComplete,owns=()=>true,workerFactory=(data)=>new Worker(new URL('./background-worker.mjs',import.meta.url),{workerData:data,resourceLimits:{maxOldGenerationSizeMb:96,maxYoungGenerationSizeMb:8,stackSizeMb:4}}),now=Date.now}={}){
+ constructor({directory,onComplete,owns=()=>true,workerFactory=(data)=>new Worker(new URL('./background-worker.mjs',import.meta.url),{workerData:data,resourceLimits:{maxOldGenerationSizeMb:160,maxYoungGenerationSizeMb:16,stackSizeMb:4}}),now=Date.now}={}){
   Object.assign(this,{directory:resolve(directory),onComplete,owns,workerFactory,now});this.jobs=new Map();this.active=null;this.epoch=0;this.disposed=false;
  }
  state(id){const j=this.jobs.get(id);return j?.state==='processing'?{state:'processing',code:'background-collection',stage:j.stage,processedSteps:j.steps,processedGenerators:j.generators}:j?.state==='failed'?{state:'limited',code:'budget-exceeded',reason:j.reason}:null;}
- request(scope,id,endpoint,{summary,isCurrent=()=>true}={}){
+ request(scope,id,endpoint,{summary,force=false,isCurrent=()=>true}={}){
   if(this.disposed||!this.owns()||!HASH.test(scope)||!GUID.test(id)||!endpoint?.csrf||!Number.isInteger(endpoint.port))return false;
   if(endpoint.socksPort!==undefined&&endpoint.socksPort!==null&&(!Number.isInteger(endpoint.socksPort)||endpoint.socksPort<1||endpoint.socksPort>65535))return false;
   const serializableEndpoint={pid:endpoint.pid,port:endpoint.port,csrf:endpoint.csrf,...(endpoint.socksPort?{socksPort:endpoint.socksPort}:{}),...(endpoint.remote?{remote:true}:{})};
-  const old=this.jobs.get(id);if(old&&old.scope===scope){if(old.state==='processing')return true;if(old.state==='failed'&&old.retryAt>this.now())return false;this.jobs.delete(id);}
+  const old=this.jobs.get(id);if(old&&old.scope===scope){if(old.state==='processing')return true;const earliest=force?Math.min(old.retryAt,(old.failedAt??0)+10000):old.retryAt;if(old.state==='failed'&&earliest>this.now())return false;this.jobs.delete(id);}
   while(this.jobs.size>=8){const key=[...this.jobs].find(([,j])=>j!==this.active&&j.state!=='processing')?.[0];if(!key)return false;this.jobs.delete(key);}
   this.jobs.set(id,{id,scope,endpoint:serializableEndpoint,summary,isCurrent,state:'processing',stage:'queued',steps:0,generators:0});void this.pump();return true;
  }
@@ -25,7 +25,7 @@ export class BackgroundStatistics {
   // usage. A watchdog or worker failure can occur after 'complete' is sent.
   const current=()=>scopeCurrent()&&(!job.cancel||Atomics.load(new Int32Array(job.cancel),0)===0);
   let directory,worker,watchdog;
-  const fail=reason=>{job.state='failed';job.reason=reason;job.retryAt=this.now()+300000;};
+  const fail=reason=>{const at=this.now();job.state='failed';job.reason=reason;job.failedAt=at;job.retryAt=at+300000;};
   try{
    await mkdir(this.directory,{recursive:true,mode:0o700});if((await lstat(this.directory)).isSymbolicLink())throw Error('Unsafe scratch directory');
    // Abrupt exits may leave scratch files. Count, do not silently delete,

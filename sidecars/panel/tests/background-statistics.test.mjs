@@ -35,7 +35,7 @@ test('real worker finishes a projected page above 8 MiB while foreground quota r
  await waitFor(()=>f.stepCalls>0);
  for(let i=0;i<4;i++)assert.deepEqual(await client.call('RetrieveUserQuotaSummary',{},false),{groups:[]});
  assert.equal(f.quotaCalls,4);
- await waitFor(()=>f.completed!==null,60000);assert.equal(f.completed.metrics.steps,18000);assert.equal(f.completed.metrics.tps,50);assert.equal(f.completed.metrics.cache.hitRate,.75);assert.equal(f.completed.metrics.context.usedFraction,.5);
+ await waitFor(()=>f.completed!==null,60000);assert.equal(f.completed.metrics.steps,18000);assert.equal(f.completed.metrics.tps,50);assert.equal(f.completed.metrics.cache.hitRate,.75);assert.equal(f.completed.metrics.context.usedFraction,.4);assert.equal(f.completed.metrics.context.estimated,false);assert.equal(f.completed.metrics.context.hostEstimatedTokens,500);
  await waitFor(()=>f.manager.active===null);assert.deepEqual(await readdir(f.dir),[],'Temporary statistics and credentials must not remain');assert.equal(f.manager.state(id),null);
 });
 test('scope cancellation prevents publication and removes scratch files',async t=>{
@@ -133,4 +133,49 @@ test('a worker failure before the completion microtask skips the completion call
  manager.request(scope,id,{pid:1,port:1234,csrf:'fixture'});
  await waitFor(()=>manager.state(id)?.state==='limited');await waitFor(()=>manager.active===null);
  assert.equal(callbackCount,0);assert.deepEqual(await readdir(dir),[]);
+});
+
+test('growing active conversation during step streaming restarts cleanly instead of aborting, and manual force retries after 10s',async t=>{
+ let summaryCalls=0,stepCalls=0;
+ const dir=await mkdtemp(join(tmpdir(),'ag-background-grow-'));let completed=null;
+ const server=createServer(async(req,res)=>{
+  let text='';for await(const c of req)text+=c;const body=JSON.parse(text),method=req.url.split('/').at(-1);
+  res.setHeader('Content-Type','application/json');
+  if(method==='GetAllCascadeTrajectories'){
+   summaryCalls++;
+   // First summary reports 2 steps; while steps stream, conversation grows to 3 steps.
+   const stepCount=summaryCalls===1?2:3;
+   res.end(JSON.stringify({trajectorySummaries:{[id]:{stepCount,lastModifiedTime:stepCount===2?'2026-12-02T01:00:00Z':'2026-12-02T01:00:05Z',status:'CASCADE_RUN_STATUS_IDLE'}}}));
+   return;
+  }
+  if(method==='GetCascadeTrajectoryGeneratorMetadata'){res.end(JSON.stringify({generatorMetadata:body.generatorMetadataOffset?[]:[generator]}));return;}
+  stepCalls++;
+  const items=Array.from({length:3},(_,i)=>({type:'PLANNER_RESPONSE',metadata:{createdAt:new Date(1700000000000+i).toISOString()}}));
+  res.end(JSON.stringify({steps:items.slice(body.stepOffset)}));
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ let clock=100000;
+ const manager=new BackgroundStatistics({directory:dir,now:()=>clock,owns:()=>true,onComplete:async(s,c,result)=>{completed=result;}});
+ t.after(async()=>{manager.dispose();server.closeAllConnections();server.close();await waitFor(()=>manager.active===null);await rm(dir,{recursive:true,force:true});});
+ const endpoint={pid:1,port:server.address().port,csrf:'fixture'};
+ assert.equal(manager.request(scope,id,endpoint),true);
+ await waitFor(()=>completed!==null,30000);
+ assert.equal(completed.metrics.steps,3);assert.ok(stepCalls>=2);
+
+ // Manual force retry bypasses 5-minute cooldown after 10s.
+ const failDir=await mkdtemp(join(tmpdir(),'ag-background-force-'));
+ let launches=0;
+ class FailWorker extends EventEmitter{
+  constructor(){super();launches++;setImmediate(()=>this.emit('message',{type:'failed',code:'timeout'}));}
+  terminate(){return Promise.resolve(0);}
+ }
+ const mgr=new BackgroundStatistics({directory:failDir,now:()=>clock,owns:()=>true,workerFactory:()=>new FailWorker(),onComplete:async()=>{}});
+ t.after(async()=>{mgr.dispose();await waitFor(()=>mgr.active===null);await rm(failDir,{recursive:true,force:true});});
+ assert.equal(mgr.request(scope,id,endpoint),true);
+ await waitFor(()=>mgr.state(id)?.state==='limited');await waitFor(()=>mgr.active===null);
+ assert.equal(mgr.state(id).reason,'timeout');
+ clock+=5000;assert.equal(mgr.request(scope,id,endpoint,{force:true}),false,'Manual force still respects 10s cooldown');
+ clock+=6000;assert.equal(mgr.request(scope,id,endpoint,{force:false}),false,'Auto retry still respects 5m cooldown');
+ assert.equal(mgr.request(scope,id,endpoint,{force:true}),true,'Manual force retries after 10s');
+ await waitFor(()=>launches>=2);await waitFor(()=>mgr.active===null);
 });

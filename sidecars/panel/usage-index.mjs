@@ -141,12 +141,8 @@ function dropRowIndexes(db){
   `);
 }
 
-function ensureSchema(db,timeZone){
+function createUsageTables(db){
   db.exec(`
-    CREATE TABLE IF NOT EXISTS index_meta (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
     CREATE TABLE IF NOT EXISTS source_files (
       source_id INTEGER PRIMARY KEY AUTOINCREMENT,
       account TEXT NOT NULL,
@@ -184,15 +180,31 @@ function ensureSchema(db,timeZone){
     );
   `);
   createRowIndexes(db);
+}
+
+function ensureSchema(db,timeZone){
+  db.exec('CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
   const getMeta=db.prepare('SELECT value FROM index_meta WHERE key=?');
   const setMeta=db.prepare('INSERT INTO index_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
-  const version=getMeta.get('schema_version')?.value;
-  if(version&&version!==SCHEMA_VERSION){
-    // Plain v2/v3 omit hours, and older fork caches include ambiguous account rows.
-    // Rebuild this derived index from the original ledgers for either layout.
-    throw Error('USAGE_INDEX_SCHEMA_MISMATCH');
-  }else if(!version){
-    setMeta.run('schema_version',SCHEMA_VERSION);
+  if(getMeta.get('schema_version')?.value!==SCHEMA_VERSION){
+    db.exec('BEGIN IMMEDIATE');
+    try{
+      // Another collector may have finished the upgrade while we waited for the lock.
+      if(getMeta.get('schema_version')?.value!==SCHEMA_VERSION){
+        // These are derived tables. Legacy versions lack the hourly columns.
+        // Keep the database file and its open handles; reload rows from the ledgers.
+        db.exec('DROP TABLE IF EXISTS source_rows; DROP TABLE IF EXISTS source_files; DROP TABLE IF EXISTS scope_summary_cache;');
+        createUsageTables(db);
+        setMeta.run('schema_version',SCHEMA_VERSION);
+        setMeta.run('time_zone',timeZone);
+      }
+      db.exec('COMMIT');
+    }catch(error){
+      try{db.exec('ROLLBACK');}catch{}
+      throw error;
+    }
+  }else{
+    createUsageTables(db);
   }
   const savedZone=getMeta.get('time_zone')?.value;
   if(!savedZone){
@@ -223,8 +235,10 @@ async function unlinkIndexFiles(indexPath){
   }
 }
 
-function isLockError(error){
-  return error?.errcode===5||error?.errcode===6||/locked|busy/i.test(String(error?.message||error?.errstr||''));
+function isCorruptIndex(error){
+  // Only SQLITE_CORRUPT and SQLITE_NOTADB justify replacing the derived file.
+  const code=error?.errcode & 0xff;
+  return code===11||code===26;
 }
 
 async function openIndexDb(directory,timeZone,{busyTimeoutMs=5000}={}){
@@ -239,7 +253,7 @@ async function openIndexDb(directory,timeZone,{busyTimeoutMs=5000}={}){
       return db;
     }catch(error){
       if(db){try{db.close();}catch{}}
-      if(attempt===0&&!isLockError(error)){
+      if(attempt===0&&isCorruptIndex(error)){
         await unlinkIndexFiles(indexPath);
         continue;
       }

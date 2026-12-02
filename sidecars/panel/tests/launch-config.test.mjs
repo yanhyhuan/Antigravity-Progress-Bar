@@ -136,6 +136,102 @@ test('parseLnkBuffer, shortcut filter and argument merging match Desktop shortcu
   assert.deepEqual(mergeDebugArguments(merged.args), { args: merged.args, added: [] });
 });
 
+test('parseLnkBuffer combines LocalBasePath and CommonPathSuffix and falls back to EnvBlock or rel path', () => {
+  const buildSplitLnk = (basePath, suffix, args = '', unicodeInfo = false) => {
+    let flags = 0x02 | 0x80;
+    if (args) flags |= 0x20;
+    const hdr = Buffer.alloc(76);
+    hdr.writeUInt32LE(0x4c, 0);
+    hdr.writeUInt32LE(flags, 0x14);
+
+    const ansiBase = Buffer.from(basePath + '\0', 'latin1');
+    const ansiSuffix = Buffer.from(suffix + '\0', 'latin1');
+    let linkInfo;
+    if (unicodeInfo) {
+      const infoHdrLen = 0x24;
+      const lbOff = infoHdrLen;
+      const cpsOff = lbOff + ansiBase.length;
+      const uniBase = Buffer.from(basePath + '\0', 'utf16le');
+      const uniSuffix = Buffer.from(suffix + '\0', 'utf16le');
+      const ubOff = cpsOff + ansiSuffix.length;
+      const ucpsOff = ubOff + uniBase.length;
+      const infoLen = ucpsOff + uniSuffix.length;
+      const infoHdr = Buffer.alloc(36);
+      infoHdr.writeUInt32LE(infoLen, 0);
+      infoHdr.writeUInt32LE(infoHdrLen, 4);
+      infoHdr.writeUInt32LE(0x03, 8);
+      infoHdr.writeUInt32LE(lbOff, 16);
+      infoHdr.writeUInt32LE(cpsOff, 24);
+      infoHdr.writeUInt32LE(ubOff, 28);
+      infoHdr.writeUInt32LE(ucpsOff, 32);
+      linkInfo = Buffer.concat([infoHdr, ansiBase, ansiSuffix, uniBase, uniSuffix]);
+    } else {
+      const infoHdrLen = 0x1c;
+      const lbOff = infoHdrLen;
+      const cpsOff = lbOff + ansiBase.length;
+      const infoLen = cpsOff + ansiSuffix.length;
+      const infoHdr = Buffer.alloc(28);
+      infoHdr.writeUInt32LE(infoLen, 0);
+      infoHdr.writeUInt32LE(infoHdrLen, 4);
+      infoHdr.writeUInt32LE(0x03, 8);
+      infoHdr.writeUInt32LE(lbOff, 16);
+      infoHdr.writeUInt32LE(cpsOff, 24);
+      linkInfo = Buffer.concat([infoHdr, ansiBase, ansiSuffix]);
+    }
+
+    const strParts = [];
+    if (args) {
+      const lenBuf = Buffer.alloc(2);
+      lenBuf.writeUInt16LE(args.length, 0);
+      strParts.push(lenBuf, Buffer.from(args, 'utf16le'));
+    }
+    return Buffer.concat([hdr, linkInfo, ...strParts]);
+  };
+
+  const ansiUsersBuf = buildSplitLnk('C:\\Users\\', 'demo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe', '--flag=1', false);
+  const ansiUsers = parseLnkBuffer(ansiUsersBuf);
+  assert.equal(ansiUsers.target, 'C:\\Users\\demo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe');
+  assert.equal(ansiUsers.args, '--flag=1');
+  assert.equal(isAntigravityDesktopShortcut('C:\\Users\\demo\\Desktop\\Antigravity.lnk', ansiUsers), true);
+
+  const ansiRootBuf = buildSplitLnk('C:\\', 'Users\\demo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe', '', false);
+  const ansiRoot = parseLnkBuffer(ansiRootBuf);
+  assert.equal(ansiRoot.target, 'C:\\Users\\demo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe');
+  assert.equal(isAntigravityDesktopShortcut('C:\\Users\\demo\\Desktop\\Antigravity.lnk', ansiRoot), true);
+
+  const uniBuf = buildSplitLnk('C:\\Users', '测试用户\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe', '', true);
+  const uniParsed = parseLnkBuffer(uniBuf);
+  assert.equal(uniParsed.target, 'C:\\Users\\测试用户\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe');
+  assert.equal(isAntigravityDesktopShortcut('C:\\Users\\测试用户\\Desktop\\Antigravity.lnk', uniParsed), true);
+
+  // EnvironmentVariableDataBlock fallback when LinkInfo is absent.
+  const envHdr = Buffer.alloc(76);
+  envHdr.writeUInt32LE(0x4c, 0);
+  envHdr.writeUInt32LE(0x80 | 0x200, 0x14);
+  const envBlk = Buffer.alloc(788);
+  envBlk.writeUInt32LE(788, 0);
+  envBlk.writeUInt32LE(0xa0000001, 4);
+  const envTarget = '%LOCALAPPDATA%\\Programs\\antigravity\\Antigravity.exe';
+  envBlk.write(envTarget, 8, 'latin1');
+  envBlk.write(envTarget, 268, 'utf16le');
+  const envParsed = parseLnkBuffer(Buffer.concat([envHdr, envBlk, Buffer.alloc(4)]));
+  assert.equal(envParsed.target, envTarget);
+  assert.equal(isAntigravityDesktopShortcut('C:\\Users\\demo\\Desktop\\Antigravity.lnk', envParsed), true);
+
+  // Relative path fallback when LinkInfo and EnvBlock are absent (e.g. Inno Setup shortcuts).
+  const relHdr = Buffer.alloc(76);
+  relHdr.writeUInt32LE(0x4c, 0);
+  relHdr.writeUInt32LE(0x08 | 0x80, 0x14);
+  const relStr = '..\\..\\Local\\Programs\\antigravity\\Antigravity.exe';
+  const relLen = Buffer.alloc(2);
+  relLen.writeUInt16LE(relStr.length, 0);
+  const relParsed = parseLnkBuffer(Buffer.concat([relHdr, relLen, Buffer.from(relStr, 'utf16le')]));
+  assert.equal(relParsed.target, null);
+  assert.equal(relParsed.rel, relStr);
+  assert.equal(isAntigravityDesktopShortcut('C:\\Users\\demo\\Desktop\\Antigravity.lnk', relParsed), true);
+  assert.equal(isAntigravityDesktopShortcut('C:\\Users\\demo\\Desktop\\Other.lnk', { target: 'C:\\Windows\\notepad.exe', rel: relStr }), false);
+});
+
 test('ensureDesktopLaunchConfig uses zero-subprocess fast path and self-heals overwritten shortcuts', async () => {
   const home = await mkdtemp(join(tmpdir(), 'ag-pulse-win-'));
   try {

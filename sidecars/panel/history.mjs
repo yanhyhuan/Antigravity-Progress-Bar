@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { safeContext } from './context.mjs';
+import { safeContextTrend } from './composition.mjs';
 import { safeTranscriptStats } from './transcript.mjs';
 import { RATE_VERSION, RATE_REASONS } from './rate-quality.mjs';
 import {safeTaskUsage} from './task-usage.mjs';
@@ -77,6 +78,8 @@ export function safeMetrics(value, conversationId) {
   result.model = typeof value.model === 'string' ? value.model.slice(0,256) : null;
   result.status = typeof value.status === 'string' && /^[A-Z0-9_]+$/.test(value.status) ? value.status : null;
   result.context = safeContext(value.context) || null;
+  const trend = safeContextTrend(value.contextTrend);
+  if (trend) result.contextTrend = trend;
   const task=safeTaskUsage(value.taskUsage);
   if(task)result.taskUsage=task;
   // Preserve the previous verified task snapshot for recovery when a large
@@ -117,11 +120,18 @@ export function shouldKeepSaved(saved, fresh) {
 }
 
 export function reconcileMetrics(saved, fresh, savedAt = null) {
-  if (shouldKeepSaved(saved,fresh)) return {...saved,taskUsage:safeTaskUsage(fresh.taskUsage)||safeTaskUsage(saved.taskUsage),delegatedConversations:fresh.delegatedConversations||saved.delegatedConversations,transcriptStats:fresh.transcriptStats||null,transcriptRestoredFromHistory:false,context:fresh.context || null,contextRestored:false,
-    restoredFromHistory:true,savedAt};
+  if (shouldKeepSaved(saved,fresh)) {
+    const contextTrend = safeContextTrend(fresh.contextTrend) || safeContextTrend(saved.contextTrend);
+    return {...saved,taskUsage:safeTaskUsage(fresh.taskUsage)||safeTaskUsage(saved.taskUsage),delegatedConversations:fresh.delegatedConversations||saved.delegatedConversations,transcriptStats:fresh.transcriptStats||null,transcriptRestoredFromHistory:false,context:fresh.context || null,...(contextTrend?{contextTrend}:{}),contextRestored:false,
+      restoredFromHistory:true,savedAt};
+  }
   const result = {...fresh,contextRestored:false,transcriptRestoredFromHistory:false,restoredFromHistory:false,
     speedRestoredFromHistory:fresh.speedRestoredFromHistory===true,
     cacheRestoredFromHistory:fresh.cacheRestoredFromHistory===true};
+  if (!result.contextTrend && saved?.contextTrend) {
+    const savedTrend = safeContextTrend(saved.contextTrend);
+    if (savedTrend) result.contextTrend = savedTrend;
+  }
   if (!usableMetrics(saved)) return result;
   // Protect only reduced cache coverage. Current quality reclassification can
   // deliberately reject timing; never revive an older, unvalidated rate.

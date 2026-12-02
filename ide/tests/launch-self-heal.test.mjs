@@ -65,6 +65,11 @@ test('isAntigravityIdeShortcut matches IDE shortcuts only and stays disjoint fro
 
   assert.equal(isAntigravityIdeShortcut('C:\\Desktop\\Antigravity.lnk', appDirect), false);
   assert.equal(isAntigravityIdeShortcut('C:\\Desktop\\Antigravity (Proxy).lnk', appProxy), false);
+
+  // Inno Setup Start Menu shortcuts may omit LinkInfo and store only a relative path.
+  const ideRelOnly = { target: null, rel: '..\\..\\..\\..\\..\\..\\Local\\Programs\\Antigravity IDE\\Antigravity IDE.exe', args: '' };
+  assert.equal(isAntigravityIdeShortcut('C:\\Start\\Antigravity IDE.lnk', ideRelOnly), true);
+  assert.equal(isAntigravityDesktopShortcut('C:\\Start\\Antigravity IDE.lnk', ideRelOnly), false);
 });
 
 test('probeActiveDebugPort distinguishes alive, stale, missing and malformed DevToolsActivePort files', async t => {

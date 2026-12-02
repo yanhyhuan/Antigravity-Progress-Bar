@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { contextMetrics, safeContext, formatModelName, modelContextReference, modelContextCapacity, modelCompressionLimit } from '../context.mjs';
+import { actualPromptTokens, contextMetrics, safeContext, formatModelName, modelContextReference, modelContextCapacity, modelCompressionLimit } from '../context.mjs';
 import { trajectoryMetrics } from '../metrics.mjs';
 import { SessionHistory, safeMetrics } from '../history.mjs';
 import { MetricsStore } from '../store.mjs';
 
 const id='11111111-1111-1111-1111-111111111111',scope='a'.repeat(64);
-const raw=(used,max=256000,n=1)=>({trajectory:{cascadeId:id,generatorMetadata:Array.from({length:n},(_,i)=>({chatModel:{modelDisplayName:'Model A',usage:{messageId:String(i),inputTokens:'100',responseOutputTokens:'100',apiProvider:'API_PROVIDER_GOOGLE_GEMINI'},streamingDuration:'2s',chatStartMetadata:{contextWindowMetadata:{estimatedTokensUsed:used,maxContextTokens:max,tokenBreakdown:{prompt:'DO NOT SAVE'}}}}}))}});
+const raw=(used,max=256000,n=1,{estimated=used,cacheRead=0,cacheWrite=0}={})=>({trajectory:{cascadeId:id,generatorMetadata:Array.from({length:n},(_,i)=>({chatModel:{modelDisplayName:'Model A',usage:{messageId:String(i),inputTokens:String(used),...(cacheRead?{cacheReadTokens:String(cacheRead)}:{}),...(cacheWrite?{cacheWriteTokens:String(cacheWrite)}:{}),responseOutputTokens:'100',apiProvider:'API_PROVIDER_GOOGLE_GEMINI'},streamingDuration:'2s',chatStartMetadata:{contextWindowMetadata:{estimatedTokensUsed:estimated,maxContextTokens:max,tokenBreakdown:{prompt:'DO NOT SAVE'}}}}}))}});
 
 test('context is latest request estimate, never accumulated tokens; 0 and over-capacity remain honest',()=>{
   const result=trajectoryMetrics(raw(112000,256000,3));
@@ -166,4 +166,94 @@ test('provider reference and unknown threshold survive numeric history round tri
  await history.save(scope,id,trajectoryMetrics(response));const restored=(await history.load(scope,id)).metrics.context;
  assert.equal(restored.usedFraction,.5);assert.equal(restored.maxTokens,256000);assert.equal(restored.providerMaxTokens,1048576);assert.equal(restored.compressionLimit,null);
  const saved=JSON.parse(await readFile(history.file(scope,id),'utf8'));assert.equal(saved.metrics.context.providerCapacitySource,'https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash');
+});
+
+test('API-reported prompt tokens take precedence over inflated host estimates while keeping host maxContextTokens',()=>{
+ assert.equal(actualPromptTokens({inputTokens:12000,cacheReadTokens:392134,cacheWriteTokens:0}),404134);
+ assert.equal(actualPromptTokens({inputTokens:'1000',cacheReadTokens:'2000',cacheWriteTokens:'500'}),3500);
+ assert.equal(actualPromptTokens({inputTokens:1000}),1000);
+ for(const bad of [null,undefined,[],{},{inputTokens:-1},{inputTokens:100,cacheReadTokens:'bad'},{inputTokens:100,cacheWriteTokens:-5}])assert.equal(actualPromptTokens(bad),null);
+
+ const reported=trajectoryMetrics({trajectory:{cascadeId:id,generatorMetadata:[{chatModel:{
+  modelDisplayName:'Gemini 4 Hydrogen (High)',
+  usage:{messageId:'m1',inputTokens:'12000',cacheReadTokens:'392134',cacheWriteTokens:'0',outputTokens:'800',apiProvider:'API_PROVIDER_GOOGLE_GEMINI'},
+  chatStartMetadata:{createdAt:'2026-12-01T10:00:00Z',contextWindowMetadata:{estimatedTokensUsed:595635,maxContextTokens:512000}},
+ }}]}});
+ assert.equal(reported.context.usedTokens,404134);
+ assert.equal(reported.context.maxTokens,512000);
+ assert.equal(reported.context.remainingTokens,512000-404134);
+ assert.equal(reported.context.usedFraction,404134/512000);
+ assert.equal(reported.context.estimated,false);
+ assert.equal(reported.context.source,'Antigravity request usage');
+ assert.equal(reported.context.hostEstimatedTokens,595635);
+
+ const withWrite=contextMetrics({estimatedTokensUsed:150000,maxContextTokens:256000},{usage:{inputTokens:10000,cacheReadTokens:80000,cacheWriteTokens:12400}});
+ assert.equal(withWrite.usedTokens,102400);
+ assert.equal(withWrite.usedFraction,.4);
+ assert.equal(withWrite.estimated,false);
+ assert.equal(withWrite.hostEstimatedTokens,150000);
+});
+
+test('in-flight, malformed, and zero-input follow-ups safely fall back to host estimates; usage without metadata never invents capacity',()=>{
+ const inFlight=trajectoryMetrics({trajectory:{cascadeId:id,generatorMetadata:[{chatModel:{
+  modelDisplayName:'Gemini 4 Neon (High)',
+  chatStartMetadata:{contextWindowMetadata:{estimatedTokensUsed:302673,maxContextTokens:512000}},
+ }}]}});
+ assert.equal(inFlight.context.usedTokens,302673);
+ assert.equal(inFlight.context.estimated,true);
+ assert.equal(inFlight.context.source,'Antigravity context window metadata');
+ assert.equal(inFlight.context.hostEstimatedTokens,302673);
+
+ const zeroInputFollowup=contextMetrics(
+  {estimatedTokensUsed:400000,maxContextTokens:512000},
+  {usage:{inputTokens:0,cacheReadTokens:0,cacheWriteTokens:0,outputTokens:0}}
+ );
+ assert.equal(zeroInputFollowup.usedTokens,400000);
+ assert.equal(zeroInputFollowup.estimated,true);
+ assert.equal(zeroInputFollowup.source,'Antigravity context window metadata');
+
+ const genuineZero=contextMetrics({estimatedTokensUsed:0,maxContextTokens:512000},{usage:{inputTokens:0,cacheReadTokens:0}});
+ assert.equal(genuineZero.usedTokens,0);
+ assert.equal(genuineZero.estimated,false);
+
+ const malformedCache=contextMetrics({estimatedTokensUsed:120000,maxContextTokens:256000},{usage:{inputTokens:10000,cacheReadTokens:'bad'}});
+ assert.equal(malformedCache.usedTokens,120000);
+ assert.equal(malformedCache.estimated,true);
+
+ const usageOnly=contextMetrics(null,{usage:{inputTokens:1000,cacheReadTokens:9000},model:'Gemini 3.8 Flash (High)'});
+ assert.equal(usageOnly.usedTokens,10000);
+ assert.equal(usageOnly.maxTokens,null);
+ assert.equal(usageOnly.usedFraction,null);
+ assert.equal(usageOnly.estimated,false);
+ assert.equal(usageOnly.hostEstimatedTokens,null);
+});
+
+test('safeContext and history round-trips preserve actual usage and host estimate comparison while rejecting spoofed fields',async t=>{
+ const directory=await mkdtemp(join(tmpdir(),'ag-context-actual-'));t.after(()=>rm(directory,{recursive:true,force:true}));
+ const history=new SessionHistory(directory);
+ const live=trajectoryMetrics(raw(12000,512000,2,{estimated:595635,cacheRead:392134}));
+ await history.save(scope,id,live);
+ const restored=(await new SessionHistory(directory).load(scope,id)).metrics.context;
+ assert.equal(restored.usedTokens,404134);
+ assert.equal(restored.maxTokens,512000);
+ assert.equal(restored.estimated,false);
+ assert.equal(restored.source,'Antigravity request usage');
+ assert.equal(restored.hostEstimatedTokens,595635);
+
+ const spoofed=safeContext({
+  usedTokens:404134,maxTokens:512000,estimated:false,source:'https://evil.example/source',
+  hostEstimatedTokens:'not-a-number',usedFraction:0.01,remainingTokens:1,credential:'secret',
+ });
+ assert.equal(spoofed.estimated,false);
+ assert.equal(spoofed.source,'Antigravity request usage');
+ assert.equal(spoofed.hostEstimatedTokens,null);
+ assert.equal(spoofed.usedFraction,404134/512000);
+ assert.equal(JSON.stringify(spoofed).includes('evil'),false);
+ assert.equal(JSON.stringify(spoofed).includes('secret'),false);
+
+ // Legacy saved context without hostEstimatedTokens restores as estimated.
+ const legacy=safeContext({usedTokens:112000,maxTokens:256000,estimated:true,source:'Antigravity context window metadata'});
+ assert.equal(legacy.estimated,true);
+ assert.equal(legacy.hostEstimatedTokens,112000);
+ assert.equal(legacy.usedFraction,112000/256000);
 });

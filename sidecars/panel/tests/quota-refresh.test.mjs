@@ -108,3 +108,31 @@ test('concurrent refreshQuota and refreshIdentity share one GetUserStatus RPC wi
  assert.notEqual(store.identity,acctA);
  assert.equal(store.quota[0].windows['5h'].remaining,0.3);
 });
+
+test('transient empty GetUserStatus response preserves signed-in identity and active epoch',async t=>{
+ let reply={userStatus:{email:'steady@example.test'}};
+ const client={
+  resetTrajectories(){},
+  async call(method){
+   if(method==='GetUserStatus')return reply;
+   return {response:{groups:[]}};
+  },
+ };
+ const store=new MetricsStore(client,{history:{load:async()=>null,save:async()=>null},background:null,transcripts:null,identityTtlMs:0});
+ t.after(()=>store.dispose());
+ await store.refreshIdentity({force:true});
+ const signedIn=store.identity,epochBefore=store.epoch;
+ assert.ok(signedIn);
+
+ // Transient empty {} response must not wipe signed-in identity or bump epoch.
+ reply={};
+ assert.equal(await store.refreshIdentity({force:true}),false);
+ assert.equal(store.identity,signedIn);
+ assert.equal(store.epoch,epochBefore);
+
+ // Explicit sign-out (userStatus present without email) still clears identity.
+ reply={userStatus:{}};
+ assert.equal(await store.refreshIdentity({force:true}),true);
+ assert.equal(store.identity,null);
+ assert.equal(store.epoch,epochBefore+1);
+});

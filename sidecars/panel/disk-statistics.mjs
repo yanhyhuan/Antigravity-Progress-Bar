@@ -30,10 +30,10 @@ CREATE TABLE IF NOT EXISTS usage(id TEXT PRIMARY KEY,j TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,j TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS intervals(a REAL,b REAL); CREATE INDEX IF NOT EXISTS interval_start ON intervals(a,b);
 CREATE TABLE IF NOT EXISTS deviations(v REAL); CREATE INDEX IF NOT EXISTS deviation_value ON deviations(v);`);
-  this.stmts=new Map();this.countCache={steps:this.db.prepare('SELECT count(*) n FROM steps').get().n,generators:this.db.prepare('SELECT count(*) n FROM generators').get().n};this.sampleCount=0;this.inTransaction=false;this.pendingWrites=0;this.sleeper=new Int32Array(new SharedArrayBuffer(4));
+  this.stmts=new Map();this.countCache={steps:this.db.prepare('SELECT count(*) n FROM steps').get().n,generators:this.db.prepare('SELECT count(*) n FROM generators').get().n};this.sampleCount=0;this.inTransaction=false;this.pendingWrites=0;this.sleeper=new Int32Array(new SharedArrayBuffer(4));this.lastYield=Date.now();
  }
  statement(sql){let s=this.stmts.get(sql);if(!s){s=this.db.prepare(sql);this.stmts.set(sql,s);}return s;}
- tick(){if(!this.current())throw Error('Background statistics cancelled');if(++this.work%this.every===0){Atomics.wait(this.sleeper,0,0,2);this.progress({processed:this.work});}}
+ tick(){if(!this.current())throw Error('Background statistics cancelled');if(++this.work%this.every===0){const now=Date.now();if(now-this.lastYield>=25){Atomics.wait(this.sleeper,0,0,1);this.lastYield=Date.now();this.progress({processed:this.work});}}}
  // Node 22.13-22.15 has node:sqlite but lacks isTransaction. Our own
  // transaction flag is authoritative there; modern runtimes additionally
  // report SQLite's automatic rollback after errors such as SQLITE_FULL.

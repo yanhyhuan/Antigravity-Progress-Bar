@@ -1,5 +1,6 @@
 // Pure transforms. No credentials, prompts, or message text enter the public result.
 import { contextMetrics } from './context.mjs';
+import { contextTrendMetrics } from './composition.mjs';
 import { classifyRates, RATE_VERSION, RATE_REASONS } from './rate-quality.mjs';
 export function seconds(value) {
   if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : null;
@@ -201,9 +202,11 @@ export function trajectoryMetrics(response, storage = null) {
     streamingSeconds, modelSeconds, toolSeconds, ttftSeconds: ttftSamples ? ttftSeconds / ttftSamples : null,
     latestShortSample: latest?.status === 'ok' && latest.duration < 1, model: latest?.model || null,
     context: contextMetrics(lastChat?.chatStartMetadata?.contextWindowMetadata, {
+      usage: lastChat?.usage,
       model:lastChat?.modelDisplayName || lastChat?.responseModel || String(lastChat?.model || ''),
       sampledAt:lastChat?.chatStartMetadata?.createdAt,
     }),
+    contextTrend: contextTrendMetrics(steps, generators),
     complete: Number(response.numTotalGeneratorMetadata ?? generators.length) === generators.length,
   };
 }

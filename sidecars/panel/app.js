@@ -25,6 +25,32 @@ let lastQuotaUsageAccount = null; const lastQuotaWindowUsage = new Map();
 let pending = false, timer = null, serverOffset = 0, lastExpiredRefresh = 0;
 let selectedCard='speed',cardMotion=null;
 let refreshRequest=null,manualRequest=null;
+let compositionExpanded=false,compositionLoading=false;
+const openPanelDrills=new Set();
+const PANEL_CAT_COLORS={
+  chatMessages:'var(--pulse-accent)',
+  tools:'var(--ctx-cat-tools)',
+  systemPrompt:'var(--ctx-cat-prompt)',
+  mcpTools:'var(--ctx-cat-mcp)',
+  skills:'var(--ctx-cat-tail)',
+  rules:'var(--ctx-cat-tail)',
+  subagents:'var(--ctx-cat-tail)',
+  plugins:'var(--ctx-cat-tail)',
+  other:'var(--ctx-cat-tail)',
+  free:'var(--pulse-track)',
+};
+const PANEL_CAT_LABELS={
+  chatMessages:'catMessages',
+  tools:'catSystemTools',
+  systemPrompt:'catSystemPrompt',
+  mcpTools:'catMcpTools',
+  skills:'catSkills',
+  rules:'catRules',
+  subagents:'catSubagents',
+  plugins:'catPlugins',
+  other:'catOther',
+  free:'catFree',
+};
 const host = window.sidecar;
 if (!host) document.body.classList.add('standalone');
 const preferenceRequest=async(input)=>{
@@ -181,6 +207,175 @@ function renderPanelTrail(samples) {
   );
 }
 
+function renderPanelContextInspector(speed, comp, hasCapacity) {
+  const segWrap = $('context-segments'), fillEl = $('context-fill');
+  const context = speed?.context;
+  const activeConv = speed?.conversationId || null;
+  const compMatches = Boolean(comp?.available && Array.isArray(comp.groups) && comp.groups.length && (!comp.conversationId || !activeConv || comp.conversationId === activeConv));
+  if (segWrap && compMatches && hasCapacity) {
+    fillEl.hidden = true;
+    segWrap.hidden = false;
+    const totalGroups = comp.groups.reduce((s, g) => s + (g.tokens || 0), 0);
+    const fillPct = Math.min(100, context.usedFraction * 100);
+    const sig = `${fillPct.toFixed(1)}|${comp.groups.map(g => `${g.id}:${g.tokens}`).join(',')}`;
+    if (segWrap.dataset.sig !== sig) {
+      segWrap.dataset.sig = sig;
+      const scale = totalGroups > 0 ? fillPct / totalGroups : 0;
+      segWrap.replaceChildren(...comp.groups.filter(g => g.tokens > 0).map(g => {
+        const i = document.createElement('i');
+        i.style.width = `${Math.max(0.5, g.tokens * scale)}%`;
+        i.style.background = PANEL_CAT_COLORS[g.id] || PANEL_CAT_COLORS.other;
+        return i;
+      }));
+    }
+  } else {
+    if (segWrap) { segWrap.hidden = true; if (segWrap.dataset.sig) { segWrap.dataset.sig = ''; segWrap.replaceChildren(); } }
+    fillEl.hidden = false;
+    fillEl.style.width = hasCapacity ? `${Math.min(1, context.usedFraction) * 100}%` : '0%';
+    fillEl.style.background = hasCapacity && context.usedFraction >= .9 ? 'var(--pulse-danger)' : hasCapacity && context.usedFraction >= .75 ? 'var(--pulse-warning)' : '';
+  }
+
+  const panel = $('panel-context-inspector');
+  const toggleBtn = $('panel-context-inspect');
+  if (!panel || !toggleBtn) return;
+  toggleBtn.setAttribute('aria-expanded', String(compositionExpanded));
+  panel.hidden = !compositionExpanded;
+  if (!compositionExpanded) return;
+
+  const statusEl = $('panel-ctx-status'), rowsEl = $('panel-ctx-breakdown'), drillsEl = $('panel-ctx-drills');
+  const pct1 = r => (typeof r === 'number' && Number.isFinite(r)) ? `${(r * 100).toFixed(1)}%` : '—';
+  const mk = (tag, cls, txt) => { const n = document.createElement(tag); if (cls) n.className = cls; if (txt !== undefined) n.textContent = String(txt); return n; };
+
+  if (compositionLoading && !comp) {
+    statusEl.hidden = false; statusEl.textContent = t('loadingComposition');
+    rowsEl.hidden = true; drillsEl.hidden = true;
+  } else if (compMatches) {
+    statusEl.hidden = true;
+    rowsEl.hidden = false;
+    rowsEl.replaceChildren();
+    const maxTok = context?.maxTokens || comp.maxTokens || comp.usedTokens || 1;
+    for (const g of comp.groups) {
+      const row = mk('div', 'ctx-cat-row');
+      const sw = mk('i', 'ctx-swatch'); sw.style.background = PANEL_CAT_COLORS[g.id] || PANEL_CAT_COLORS.other;
+      row.append(sw, mk('span', 'ctx-cat-name', t(PANEL_CAT_LABELS[g.id] || 'catOther')), mk('span', 'ctx-cat-toks', compact(g.tokens)), mk('span', 'ctx-cat-pct', pct1(g.tokens / maxTok)));
+      rowsEl.append(row);
+    }
+    const usedTok = comp.usedTokens ?? context?.usedTokens;
+    if (maxTok > 0 && typeof usedTok === 'number') {
+      const freeTok = Math.max(0, maxTok - usedTok);
+      rowsEl.append(mk('div', 'ctx-divider'));
+      const freeRow = mk('div', 'ctx-cat-row is-muted');
+      const sw = mk('i', 'ctx-swatch'); sw.style.background = PANEL_CAT_COLORS.free;
+      freeRow.append(sw, mk('span', 'ctx-cat-name', t('catFree')), mk('span', 'ctx-cat-toks', compact(freeTok)), mk('span', 'ctx-cat-pct', pct1(freeTok / maxTok)));
+      rowsEl.append(freeRow);
+    }
+    const drillList = (comp.drilldowns || []).filter(d => Array.isArray(d.items) && d.items.length > 0);
+    drillsEl.hidden = !drillList.length;
+    drillsEl.replaceChildren();
+    for (const d of drillList) {
+      const open = openPanelDrills.has(d.id);
+      const head = mk('button', 'ctx-drill-head'); head.type = 'button'; head.setAttribute('aria-expanded', String(open));
+      head.append(mk('span', '', `${open ? '▾' : '▸'} ${t(PANEL_CAT_LABELS[d.id] || 'catOther')}`), mk('span', '', String(d.count || d.items.length)));
+      head.addEventListener('click', () => { if (openPanelDrills.has(d.id)) openPanelDrills.delete(d.id); else openPanelDrills.add(d.id); render(); });
+      drillsEl.append(head);
+      if (open) {
+        const list = mk('div', 'ctx-drill-list');
+        for (const item of d.items) {
+          const r = mk('div', 'ctx-drill-row');
+          const shortName = item.name.length > 28 && (item.name.includes('\\') || item.name.includes('/'))
+            ? item.name.split(/[\\/]+/).filter(Boolean).slice(-2).join('/')
+            : item.name;
+          const labelEl = mk('span', '', shortName);
+          labelEl.title = item.name;
+          r.append(labelEl, mk('span', '', compact(item.tokens)));
+          list.append(r);
+        }
+        drillsEl.append(list);
+      }
+    }
+  } else {
+    statusEl.hidden = true;
+    drillsEl.hidden = true;
+    const tr = speed?.transcriptStats;
+    if (tr && ['ready', 'partial'].includes(tr.status) && tr.totalTokens > 0) {
+      rowsEl.hidden = false;
+      rowsEl.replaceChildren();
+      for (const [k, v, c] of [['transcriptUser', tr.userTokens, 'var(--pulse-accent)'], ['transcriptAssistant', tr.assistantTokens, 'var(--ctx-cat-prompt)'], ['transcriptTool', tr.toolTokens, 'var(--ctx-cat-tools)'], ['transcriptSystem', tr.systemTokens, 'var(--ctx-cat-tail)']]) {
+        if (!(v > 0)) continue;
+        const row = mk('div', 'ctx-cat-row');
+        const sw = mk('i', 'ctx-swatch'); sw.style.background = c;
+        row.append(sw, mk('span', 'ctx-cat-name', t(k)), mk('span', 'ctx-cat-toks', compact(v)), mk('span', 'ctx-cat-pct', pct1(v / tr.totalTokens)));
+        rowsEl.append(row);
+      }
+    } else {
+      rowsEl.hidden = true;
+      rowsEl.replaceChildren();
+    }
+  }
+
+  // Trend SVG
+  const trend = speed?.contextTrend || null;
+  const points = Array.isArray(trend?.points) ? trend.points : [];
+  const compactions = Array.isArray(trend?.compactions) ? trend.compactions : [];
+  const metaEl = $('panel-ctx-trend-meta'), boxEl = $('panel-ctx-trend-box'), emptyEl = $('panel-ctx-trend-empty');
+  const oldSvg = boxEl.querySelector('svg.ctx-trend-svg'); if (oldSvg) oldSvg.remove();
+  metaEl.textContent = points.length ? t('contextTrendReqCount', { n: trend.totalRequests || points.length }) : '';
+  if (!points.length) {
+    emptyEl.hidden = false; emptyEl.textContent = t('contextTrendEmpty');
+  } else {
+    emptyEl.hidden = true;
+    const NS = 'http://www.w3.org/2000/svg';
+    const sv = (tag, attrs) => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v)); return n; };
+    const W = 260, H = 76, padL = 4, padR = 4, padT = 6, padB = 6, plotW = W - padL - padR, plotH = H - padT - padB;
+    const fallbackMax = context?.maxTokens || Math.max(...points.map(p => p.maxTokens || p.usedTokens), 1);
+    const ratios = points.map(p => Math.min(1, p.usedTokens / (p.maxTokens || fallbackMax || 1)));
+    const coords = ratios.map((r, i) => [
+      Math.round((points.length === 1 ? padL + plotW / 2 : padL + (i / (points.length - 1)) * plotW) * 10) / 10,
+      Math.round((padT + plotH * (1 - r)) * 10) / 10,
+    ]);
+    const svg = sv('svg', { class: 'ctx-trend-svg', viewBox: `0 0 ${W} ${H}` });
+    svg.append(
+      sv('line', { x1: padL, x2: W - padR, y1: padT + plotH * 0.1, y2: padT + plotH * 0.1, stroke: 'var(--pulse-danger)', 'stroke-width': 1, 'stroke-dasharray': '3 3', opacity: 0.45 }),
+      sv('line', { x1: padL, x2: W - padR, y1: padT + plotH * 0.5, y2: padT + plotH * 0.5, stroke: 'var(--pulse-separator)', 'stroke-width': 1, 'stroke-dasharray': '3 3' }),
+    );
+    if (coords.length === 1) {
+      svg.append(sv('circle', { cx: coords[0][0], cy: coords[0][1], r: 3, fill: 'var(--pulse-accent)' }));
+    } else {
+      const lineD = 'M' + coords.map(c => c.join(' ')).join('L');
+      svg.append(
+        sv('path', { d: `${lineD}L${coords.at(-1)[0]} ${padT + plotH}L${coords[0][0]} ${padT + plotH}Z`, fill: 'color-mix(in srgb,var(--pulse-accent) 14%,transparent)' }),
+        sv('path', { d: lineD, fill: 'none', stroke: 'var(--pulse-accent)', 'stroke-width': 1.6, 'stroke-linejoin': 'round' }),
+      );
+    }
+    for (const c of compactions) {
+      const idx = Math.max(0, Math.min(coords.length - 1, c.pointIndex > 0 ? c.pointIndex - 1 : 0));
+      const cx = coords[idx][0];
+      svg.append(
+        sv('line', { x1: cx, x2: cx, y1: padT, y2: padT + plotH, stroke: 'var(--pulse-warning)', 'stroke-width': 1.1, 'stroke-dasharray': '2 2' }),
+        sv('circle', { cx, cy: coords[idx][1], r: 2.5, fill: 'var(--pulse-card)', stroke: 'var(--pulse-warning)', 'stroke-width': 1.4 }),
+      );
+    }
+    boxEl.append(svg);
+  }
+  const compListEl = $('panel-ctx-comp-list');
+  if (compactions.length) {
+    compListEl.hidden = false;
+    compListEl.replaceChildren();
+    const baseOffset = Math.max(0, (trend?.totalRequests || points.length) - points.length);
+    for (const c of compactions) {
+      const row = mk('div', 'ctx-comp-row');
+      row.append(
+        mk('span', '', t('compactionStepLabel', { index: baseOffset + Math.max(1, c.pointIndex) })),
+        mk('span', '', `${c.beforeTokens !== null ? compact(c.beforeTokens) : '—'} → ${c.afterTokens !== null ? compact(c.afterTokens) : '—'}`),
+      );
+      compListEl.append(row);
+    }
+  } else {
+    compListEl.hidden = true;
+    compListEl.replaceChildren();
+  }
+}
+
 function render() {
   if (!snapshot) return;
   const groups = snapshot.groups || [], speed = snapshot.speed, composerModel = snapshot.composerModel || null;
@@ -324,13 +519,20 @@ function render() {
   cacheAttr('title',currentOnly?t('taskCurrentOnly'):null);
   const context=speed?.context,hasCapacity=typeof context?.usedFraction==='number';
   const transcript=speed?.transcriptStats;
-  const compactions=transcript&&['ready','partial'].includes(transcript.status)&&typeof transcript.compactionMarkers==='number'?transcript.compactionMarkers:null;
+  const trendCompactions=typeof speed?.contextTrend?.totalCompactions==='number'&&speed.contextTrend.totalCompactions>0?speed.contextTrend.totalCompactions:null;
+  const trCompactions=transcript&&['ready','partial'].includes(transcript.status)&&typeof transcript.compactionMarkers==='number'?transcript.compactionMarkers:null;
+  const compactions=trendCompactions??trCompactions;
   const compSuffix=compactions!==null&&compactions>0?` · 🗜 ${t('contextCompactionCount',{n:compactions})}`:'';
+  const hasHostEst=typeof context?.hostEstimatedTokens==='number'&&Number.isFinite(context.hostEstimatedTokens);
+  const ctxDetailTip=context?(context.estimated===false
+    ?`${t('contextActualLabel')}: ${t('contextTokens',{used:count(context.usedTokens),max:context.maxTokens===null?'—':count(context.maxTokens)})}${hasHostEst?` · ${t('contextHostEstShort',{est:count(context.hostEstimatedTokens)})}`:''}`
+    :`${t('contextEstimateLabel')}: ${t('contextTokens',{used:count(context.usedTokens),max:context.maxTokens===null?'—':count(context.maxTokens)})}`):null;
   $('strip-context').textContent=hasCapacity?`${Math.round(context.usedFraction*100)}%`:'—';
   $('strip-context-size').textContent=context?`${compact(context.usedTokens)} / ${context.maxTokens===null?'—':compact(context.maxTokens)}`:'—';
-  $('context-tab').title=(context?t('contextTokens',{used:count(context.usedTokens),max:context.maxTokens===null?'—':count(context.maxTokens)}):t('contextUnknown'))+compSuffix;
+  $('context-tab').title=(ctxDetailTip||t('contextUnknown'))+compSuffix;
   $('context-summary').textContent=hasCapacity?t('contextUsed',{used:Math.round(context.usedFraction*100),remaining:Math.round(context.remainingFraction*100)}):t('contextUnknown');
   $('context-tokens').textContent=context?t('contextTokens',{used:compact(context.usedTokens),max:context.maxTokens===null?'—':compact(context.maxTokens)}):'—';
+  if(ctxDetailTip)$('context-tokens').setAttribute('title',ctxDetailTip);else $('context-tokens').removeAttribute('title');
   $('context-model').textContent=context?.model||'—';
   const compactionPill=$('context-compaction-pill');
   if(compactionPill){
@@ -340,8 +542,7 @@ function render() {
       compactionPill.title=t('contextCompactionsTitle',{n:compactions});
     }
   }
-  $('context-fill').style.width=hasCapacity?`${Math.min(1,context.usedFraction)*100}%`:'0%';
-  $('context-fill').style.background=hasCapacity&&context.usedFraction>=.9?'var(--pulse-danger)':hasCapacity&&context.usedFraction>=.75?'var(--pulse-warning)':'';
+  renderPanelContextInspector(speed, snapshot.contextComposition || null, hasCapacity);
   if(hasCapacity){$('context-track').setAttribute('aria-valuenow',String(Math.min(100,context.usedFraction*100)));$('context-track').setAttribute('aria-valuemin','0');$('context-track').setAttribute('aria-valuemax','100');}else $('context-track').removeAttribute('aria-valuenow');
   text('strip-cache',percent(cache?.hitRate));text('cache-rate',percent(cache?.hitRate));
   const tokens=usage?.tokens || cache;
@@ -425,7 +626,7 @@ function refreshManually(){
   if(manualRequest)return;
   refreshBusy(true);const started=performance.now();
   manualRequest=(async()=>{
-    try{if(pending)await refreshRequest;await refresh(true);}
+    try{if(pending)await refreshRequest;await refresh(true,{includeComposition:compositionExpanded});}
     finally{
       const remaining=250-(performance.now()-started);
       if(remaining>0)await new Promise(resolve=>setTimeout(resolve,remaining));
@@ -433,14 +634,17 @@ function refreshManually(){
     }
   })();
 }
-function refresh(force = false) {
-  if (pending) return refreshRequest;
+function refresh(force = false, { includeComposition = false } = {}) {
+  if (pending && !includeComposition) return refreshRequest;
+  if (pending && includeComposition) return refreshRequest.then(() => refresh(force, { includeComposition: true }));
   pending = true;
+  if (includeComposition) compositionLoading = true;
   refreshRequest=(async()=>{
   try {
     const params = new URLSearchParams();
     if (host?.conversationId) params.set('conversationId',host.conversationId);
     if (force) params.set('force','1');
+    if (includeComposition) params.set('includeComposition','1');
     const transport = host?.fetch ? host.fetch.bind(host) : fetch;
     const response = await transport(`/api/metrics?${params}`,{cache:'no-store'});
     if (!response.ok) throw new Error(t('panelUnavailable'));
@@ -457,11 +661,20 @@ function refresh(force = false) {
     else { $('health-note').textContent = language.errorMessage(error.message); $('health-note').classList.add('warning'); }
   } finally {
     pending = false; refreshRequest=null;
+    if (includeComposition) { compositionLoading = false; render(); }
     clearTimeout(timer); timer = setTimeout(refresh, document.hidden ? 10000 : 2200);
   }
   })();
   return refreshRequest;
 }
+$('panel-context-inspect')?.addEventListener('click', () => {
+  compositionExpanded = !compositionExpanded;
+  render();
+  const activeConv = snapshot?.speed?.conversationId || null;
+  const comp = snapshot?.contextComposition;
+  const hasComp = Boolean(comp && (!comp.conversationId || !activeConv || comp.conversationId === activeConv));
+  if (compositionExpanded && !hasComp) void refresh(false, { includeComposition: true });
+});
 $('quota-group').addEventListener('change', event => { selectedGroup = event.target.value === autoGroupId ? null : event.target.value; render(); });
 $('refresh-button').addEventListener('click', refreshManually);
 languagePicker=language.mountLanguagePicker({button:$('language-toggle'),parent:document.body,choose:value=>preferences.choose(value)});

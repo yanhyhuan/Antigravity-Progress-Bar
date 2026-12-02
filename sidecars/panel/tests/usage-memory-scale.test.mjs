@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
+import {DatabaseSync} from 'node:sqlite';
 import {UsageLedger,DesktopUsage} from '../usage.mjs';
 import {INDEX_FILENAME} from '../usage-index.mjs';
 import {MetricsStore} from '../store.mjs';
@@ -195,10 +196,12 @@ test('MetricsStore LRU cap, TrajectoryReader cache cap, and DesktopUsage memory 
   assert.equal(store.sessions.has(cid(4)),true);
   assert.equal(store.sessions.has(cid(5)),false);
 
-  // 2. TrajectoryReader cache cap bounds inactive entries, defaults to full budgetBytes,
-  // and evicts settled entries before actively running conversations.
+  // 2. TrajectoryReader allows arbitrarily large active conversations without
+  // an 8 MiB rejection wall, keeps inactive cache bounded at 32 MiB, and
+  // evicts settled entries before actively running conversations.
   const defaultReader=new TrajectoryReader({now:()=>1000});
-  assert.equal(defaultReader.cacheBudgetBytes,defaultReader.budgetBytes);
+  assert.equal(defaultReader.budgetBytes,Infinity);
+  assert.equal(defaultReader.cacheBudgetBytes,32*1024*1024);
   const reader=new TrajectoryReader({now:()=>1000},{budgetBytes:1024*1024,cacheBudgetBytes:2000,maxCachedEntries:2});
   reader.entries.set('a',{data:{},bytes:1200,pending:null});reader.cachedBytes+=1200;
   reader.entries.set('b',{data:{},bytes:1200,pending:null});reader.cachedBytes+=1200;
@@ -245,4 +248,33 @@ test('MetricsStore LRU cap, TrajectoryReader cache cap, and DesktopUsage memory 
   assert.equal(trimmedReader,1);
   assert.equal(trimmedStore,1);
   assert.equal(tracker.status,'syncing');
+});
+
+test('legacy schema v1 usage index upgrades in-place to the hourly schema without unlinking open SQLite file',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'ag-usage-schema-v1-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const ledger=new UsageLedger(dir);
+  await ledger.ingest(acctA,cid(1),{trajectory:{cascadeId:cid(1),steps:[],generatorMetadata:[{chatModel:{modelDisplayName:'Gemini 4 Neon',chatStartMetadata:{createdAt:'2026-10-30T08:00:00Z'},usage:{messageId:'req-1',inputTokens:100,cacheReadTokens:400,outputTokens:100,responseOutputTokens:100,apiProvider:'API_PROVIDER_GOOGLE_GEMINI'}}}]}});
+  await ledger.summary(acctA,Date.parse('2026-10-30T09:00:00Z'));
+
+  // Stock v1 lacks hourly columns. Keep a second handle open throughout migration.
+  const idxPath=join(dir,'.usage-index-v1.sqlite');
+  const rw=new DatabaseSync(idxPath);
+  rw.exec('ALTER TABLE source_rows DROP COLUMN hour; ALTER TABLE scope_summary_cache DROP COLUMN hours_from');
+  rw.prepare("UPDATE index_meta SET value='1' WHERE key='schema_version'").run();
+  rw.prepare("UPDATE index_meta SET value='UTC' WHERE key='time_zone'").run();
+  rw.close();
+  const reader=new DatabaseSync(idxPath,{readOnly:true});
+  try{
+    const fresh=await new UsageLedger(dir).summary(acctA,Date.parse('2026-10-30T09:00:00Z'));
+    assert.equal(fresh.requests,1);
+    assert.equal(fresh.totalTokens,600);
+    assert.equal(reader.prepare("SELECT value FROM index_meta WHERE key='schema_version'").get()?.value,'3-hours-v1');
+    assert.equal(reader.prepare("SELECT value FROM index_meta WHERE key='time_zone'").get().value,'Asia/Shanghai');
+    assert.equal(reader.prepare('SELECT hour FROM source_rows').get().hour,16);
+    assert.equal(reader.prepare('SELECT hours_from FROM scope_summary_cache LIMIT 1').get().hours_from,fresh.hoursFrom);
+    assert.equal(fresh.days.at(-1).hours[16].total,600);
+  }finally{
+    try{reader.close();}catch{}
+  }
 });

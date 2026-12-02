@@ -91,9 +91,47 @@ test('child proof requires its own frame, parent and same bounded loopback trans
  for(const modify of cases){const f=fixture();modify(f);assert.deepEqual(await scan(f),[]);}
 });
 test('terminal, artifact, settings, remote, ambiguous flags and malformed conversations are rejected',async()=>{
- const urls=[backend.replace('/?','/terminal?'),backend.replace('/?','/artifact-standalone?'),backend.replace('/?','/settings-standalone?'),backend.replace('/?','/c/not-a-guid?'),backend.replace('127.0.0.1','evil.example'),backend.replace('http://','file://'),backend.replace('extensionView=true','extensionView=false'),backend+'&extensionView=true',backend.replace('extensionVariant=vs-code','extensionVariant=other'),backend+'#untrusted'];
+ const urls=[backend.replace('/?','/terminal?'),backend.replace('/?','/artifact-standalone?'),backend.replace('/?','/settings-standalone?'),backend.replace('/?','/c/not-a-guid?'),backend.replace('127.0.0.1','evil.example'),backend.replace('http://','file://'),backend.replace('extensionView=true','extensionView=false'),backend+'&extensionView=true',backend.replace('extensionVariant=vs-code','extensionVariant=other'),backend+'#untrusted',backend+'#t=',backend+'#t=short',backend+'#t=0123456789abcdefg',backend+'#T=0123456789abcdef0123456789abcdef',backend+'#t=0123456789abcdef0123456789abcdef&extra=1',backend+'#t='+'a'.repeat(129)];
  for(const url of urls){const f=fixture();f.content.url=url;f.targets[2].url=url;f.tree.childFrames[0].childFrames[0].frame.url=url;assert.deepEqual(await scan(f),[]);}
  const f=fixture();f.targets[2].url=backend.replace('/?','/c/'+uuid+'?');f.tree.childFrames[0].childFrames[0].frame.url=f.targets[2].url;assert.equal((await scan(f)).length,1,'SPA navigation may select a conversation under the same validated Agent backend');
+});
+test('IDE 2.9 bootstrap token fragment #t=<hex> is accepted for both stripped and CDP urlFragment frames',async()=>{
+ const token32='0123456789abcdef0123456789abcdef';
+ const convBase=backend.replace('/?','/c/'+uuid+'?');
+ const convWithToken=`${convBase}#t=${token32}`;
+
+ // Case 1: iframe src keeps #t=<hex> while child frame already stripped the fragment via replaceState.
+ const stripped=fixture();
+ stripped.content.url=convWithToken;
+ stripped.targets[2].url=convBase;
+ stripped.tree.childFrames[0].childFrames[0].frame.url=convBase;
+ const resStripped=await scan(stripped);
+ assert.equal(resStripped.length,1);
+ assert.equal(resStripped[0].expectedUrl,convBase);
+
+ // Case 2: child frame still carries #t=<hex>, split across CDP frame.url + frame.urlFragment.
+ const split=fixture();
+ split.content.url=convWithToken;
+ split.targets[2].url=convWithToken;
+ split.tree.childFrames[0].childFrames[0].frame={id:'jetski',parentId:'content',url:convBase,urlFragment:`#t=${token32}`};
+ const resSplit=await scan(split);
+ assert.equal(resSplit.length,1);
+ assert.equal(resSplit[0].expectedUrl,convWithToken);
+
+ // Case 3: uppercase 64-char hex token is also accepted.
+ const upper64=`${convBase}#t=${'ABCDEF0123456789'.repeat(4)}`;
+ const upper=fixture();
+ upper.content.url=upper64;
+ upper.targets[2].url=upper64;
+ upper.tree.childFrames[0].childFrames[0].frame={id:'jetski',parentId:'content',url:convBase,urlFragment:`#t=${'ABCDEF0123456789'.repeat(4)}`};
+ assert.equal((await scan(upper)).length,1);
+
+ // Case 4: unexpected urlFragment on CDP frame is rejected when raw target URL has no fragment.
+ const mismatch=fixture();
+ mismatch.content.url=convWithToken;
+ mismatch.targets[2].url=convBase;
+ mismatch.tree.childFrames[0].childFrames[0].frame={id:'jetski',parentId:'content',url:convBase,urlFragment:'#untrusted'};
+ assert.deepEqual(await scan(mismatch),[]);
 });
 test('discovery bounds target lists, contexts, frames and deep trees',async()=>{
  const tooMany=fixture();tooMany.targets.push(...Array.from({length:129},(_,i)=>target('x'+i,'iframe',backend)));assert.deepEqual(await scan(tooMany),[]);assert.equal(tooMany.connections.length,0);

@@ -40,7 +40,7 @@ def checked_assets(root, tag):
             archive.getinfo(prefix + required)
         for required in IDE_RUNTIME_MODULES:
             archive.getinfo(prefix + required)
-        for required in ['compat/pricing.cjs', 'compat/usage-ui.cjs', 'sidecars/panel/socks5.mjs', 'sidecars/panel/ssh-remote.mjs', 'sidecars/panel/rate-quality.mjs', 'sidecars/panel/quota-estimator.mjs', 'sidecars/panel/usage.mjs', 'sidecars/panel/pricing.mjs']:
+        for required in ['compat/pricing.cjs', 'compat/usage-ui.cjs', 'compat/context-ui.cjs', 'sidecars/panel/composition.mjs', 'sidecars/panel/socks5.mjs', 'sidecars/panel/ssh-remote.mjs', 'sidecars/panel/rate-quality.mjs', 'sidecars/panel/quota-estimator.mjs', 'sidecars/panel/usage.mjs', 'sidecars/panel/pricing.mjs']:
             archive.getinfo(prefix + required)
         for required in LARGE_CONVERSATION_MODULES:
             archive.getinfo(prefix + required)
@@ -74,7 +74,7 @@ def checked_assets(root, tag):
             archive.getinfo(name)
         for name in IDE_RUNTIME_MODULES:
             archive.getinfo('extension/' + name)
-        for name in ['compat/host-theme.mjs', 'compat/launch-config.mjs', 'compat/pricing.cjs', 'compat/usage-ui.cjs', 'sidecars/panel/socks5.mjs', 'sidecars/panel/ssh-remote.mjs', 'sidecars/panel/rate-quality.mjs', 'sidecars/panel/quota-estimator.mjs', 'sidecars/panel/usage.mjs', 'sidecars/panel/pricing.mjs']:
+        for name in ['compat/host-theme.mjs', 'compat/launch-config.mjs', 'compat/pricing.cjs', 'compat/usage-ui.cjs', 'compat/context-ui.cjs', 'sidecars/panel/composition.mjs', 'sidecars/panel/socks5.mjs', 'sidecars/panel/ssh-remote.mjs', 'sidecars/panel/rate-quality.mjs', 'sidecars/panel/quota-estimator.mjs', 'sidecars/panel/usage.mjs', 'sidecars/panel/pricing.mjs']:
             archive.getinfo('extension/' + name)
         for name in LARGE_CONVERSATION_MODULES:
             archive.getinfo('extension/' + name)

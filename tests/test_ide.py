@@ -50,6 +50,7 @@ class IdeTests(unittest.TestCase):
                 checksum = output.with_suffix(output.suffix + '.sha256')
                 original_checksum = checksum.read_bytes()
                 ide_runtime = ('compat/host-theme.mjs', 'compat/launch-config.mjs', 'compat/pricing.cjs',
+                               'compat/context-ui.cjs', 'sidecars/panel/composition.mjs', 'sidecars/panel/pricing.mjs',
                                'sidecars/panel/socks5.mjs', 'sidecars/panel/ssh-remote.mjs',
                                'ide/main.mjs', 'ide/runtime.mjs', 'ide/webview-targets.mjs', 'ide/client.mjs',
                                'ide/remote-client.mjs', 'ide/launch-self-heal.mjs', 'ide/discovery.mjs', 'ide/surface.cjs')

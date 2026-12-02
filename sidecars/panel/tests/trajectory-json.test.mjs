@@ -55,3 +55,40 @@ test('a real HTTP step page above the old 32 MiB cap restores all metrics withou
  assert.equal(trajectoryMetrics(raw).tps,100);assert.equal(trajectoryMetrics(raw).cache.hitRate,.75);
  console.log(JSON.stringify({longConversationRegression:true,wireBytes,retainedBytes:Buffer.byteLength(JSON.stringify(raw)),context:trajectoryMetrics(raw).context.usedTokens,cache:trajectoryMetrics(raw).cache.hitRate}));
 });
+
+test('retryInfos retains only output token counters and >8 MiB retained conversations complete directly in foreground',async t=>{
+ const duplicated={
+  generatorMetadata:[{
+   stepIndices:[1],
+   chatModel:{
+    usage:{inputTokens:'100',cacheReadTokens:'300',outputTokens:'200',responseOutputTokens:'200',thinkingOutputTokens:'0',apiProvider:'API_PROVIDER_GOOGLE_GEMINI',responseId:'r-1',messageId:'r-1',model:'M'},
+    retryInfos:[{usage:{inputTokens:'100',cacheReadTokens:'300',outputTokens:'200',responseOutputTokens:'200',thinkingOutputTokens:'0',apiProvider:'API_PROVIDER_GOOGLE_GEMINI',responseId:'r-1',messageId:'r-1',model:'M'}}],
+   },
+  }],
+ };
+ const compact=project(JSON.stringify(duplicated));
+ assert.deepEqual(compact.generatorMetadata[0].chatModel.retryInfos,[{usage:{outputTokens:'200',responseOutputTokens:'200',thinkingOutputTokens:'0'}}]);
+
+ // >9 MiB retained projected statistics (>8 MiB old cap) must complete directly in foreground with default client.
+ const count=16000;
+ const server=createServer(async(req,res)=>{
+  let text='';for await(const c of req)text+=c;const body=JSON.parse(text),method=req.url.split('/').at(-1);
+  res.writeHead(200,{'Content-Type':'application/json'});
+  if(method==='GetAllCascadeTrajectories'){res.end(JSON.stringify({trajectorySummaries:{[id]:{stepCount:count,lastModifiedTime:'2026-12-02T07:38:00Z',status:'CASCADE_RUN_STATUS_IDLE'}}}));return;}
+  if(method==='GetCascadeTrajectoryGeneratorMetadata'){res.end(JSON.stringify({generatorMetadata:body.generatorMetadataOffset?[]:[{stepIndices:[1],chatModel:{modelDisplayName:'Fixture',streamingDuration:'2s',usage:{responseId:'mega-1',apiProvider:'API_PROVIDER_GOOGLE_GEMINI',inputTokens:'100',cacheReadTokens:'300',outputTokens:'100',responseOutputTokens:'100'},chatStartMetadata:{createdAt:'2026-12-02T07:38:00Z',contextWindowMetadata:{estimatedTokensUsed:400,maxContextTokens:1000}}}}]}));return;}
+  res.write('{"steps":[');
+  const pad='x'.repeat(600);
+  for(let i=body.stepOffset;i<count;i++){
+   const row=JSON.stringify({type:`RUN_COMMAND_${pad}`,metadata:{createdAt:'2026-12-02T07:38:00Z'}});
+   if(!res.write((i>body.stepOffset?',':'')+row))await once(res,'drain');
+  }
+  res.end(']}');
+ });
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>new Promise(r=>server.close(r)));
+ const port=server.address().port;
+ const client=new AntigravityClient({paths:()=>({log:'fixture'}),readLog:async()=>`listening on random port at ${port} for HTTP\n`,processes:async()=>[{ProcessId:42,CommandLine:'language_server --standalone --csrf_token=fixture',Ports:[port]}]});
+ const raw=await client.trajectory(id);
+ assert.equal(raw.numTotalSteps,count);
+ assert.ok(Buffer.byteLength(JSON.stringify(raw))>9*1024*1024,'Projected statistics exceed legacy 8 MiB ceiling');
+ assert.equal(trajectoryMetrics(raw).requests,1);
+});

@@ -15,7 +15,9 @@ module.exports = function createDashboardI18n(initialLanguage) {
       transcriptTitle:'Recorded text estimate',transcriptUser:'User text',transcriptAssistant:'Replies + thinking',transcriptTool:'Tool output',transcriptSystem:'System text',transcriptMarkers:'Compaction markers',transcriptImages:'Image-generation steps',transcriptPartial:'partial',transcriptLoading:'Loading…',transcriptUnavailable:'Unavailable',transcriptSaved:'saved',transcriptBasis:'Estimated logged text, not active context or billed usage. Hidden prompts, media and tool-call arguments are excluded.',
       contextHostLimit:'Active window (host)',contextProviderCapacity:'Provider capacity reference',contextCompressionLimit:'Compaction threshold',contextLimitUnknown:'Unknown',contextReferenceBasis:'Provider specification; not this session\'s available capacity.',
       contextCompactions:'Compactions',contextCompactionCount:'{n}×',contextCompactionsTitle:'Context compactions recorded in this conversation: {n}',
-      context:'Context window',contextShort:'Ctx',contextUsed:'{used}% used',contextTokens:'{used} / {max} toks',contextUnknown:'Context capacity unavailable',contextUnavailable:'Context statistics are unavailable for this request.',contextBasis:'Host estimate at the latest request start; not cumulative tokens or a live streaming counter.',contextModel:'Sampled model',contextLimit:'Window capacity',contextUsage:'Used tokens (estimate)',contextSaved:'Showing saved context statistics ({time}).',contextExceeded:'The host estimate exceeds the reported capacity.',
+      context:'Context window',contextShort:'Ctx',contextUsed:'{used}% used',contextTokens:'{used} / {max} toks',contextUnknown:'Context capacity unavailable',contextUnavailable:'Context statistics are unavailable for this request.',contextBasis:'API-reported prompt tokens from the latest completed request; falls back to the host estimate while a request is in flight.',contextActualLabel:'API reported',contextEstimateLabel:'Host estimate',contextHostEstShort:'Host est. {est}',contextModel:'Sampled model',contextLimit:'Window capacity',contextUsage:'Used tokens',contextSaved:'Showing saved context statistics ({time}).',contextExceeded:'The reported prompt tokens exceed the host window capacity.',
+      inspectContext:'Inspect',contextInspectorTitle:'Context composition',contextInspectorAria:'Context composition details',catMessages:'Messages',catSystemTools:'System tools',catSystemPrompt:'System prompt',catMcpTools:'MCP tools',catSkills:'Skills',catRules:'Rules',catSubagents:'Subagents',catPlugins:'Plugins',catOther:'Other',catFree:'Free space',kpiSystemTools:'System & tools',kpiMessages:'Messages',kpiPeak:'Peak used',contextTrendTitle:'Occupancy trend',contextTrendEmpty:'Waiting for request samples',contextTrendPoint:'#{index} · {used} ({pct})',contextTrendReqCount:'{n} reqs',contextCompactionsTitleShort:'Compactions',compactionStepLabel:'After #{index}',hostCompositionUnavailable:'Host did not return system/tool breakdown',loadingComposition:'Loading breakdown…',noConversationContext:'No active conversation selected',close:'Close',back:'Back',
+      customizeBar:'Customize status bar',barVisibility:'Visible status chips',barChipSpeed:'Speed',barChipCache:'Cache',barPlacement:'Status bar placement',barPlacementInline:'Inline',barPlacementFooter:'Footer',barPrefsSaveFailed:'Status bar preference could not be saved. Try again.',
       savedStats:'Showing saved conversation statistics ({time}).',saveFailed:'Statistics could not be saved locally.',
       strip:'Antigrative Dashboard statistics',session:'Session statistics',cache:'Cache hit',cacheTitle:'Token usage',five:'Five-hour quota',week:'Weekly quota',weekShort:'Wk',
       modelTime:'Model time',toolTime:'Tool time',ttft:'Average TTFT',ttftShort:'TTFT',latestSpeed:'Latest speed',sessionAvg:'Session avg',peakSpeed:'Peak',basisShortResponse:'Response',basisShortAll:'Output',sessionTps:'Session TPS',latest:'Last request',tokens:'Response / thinking',remaining:'remaining',
@@ -54,7 +56,9 @@ module.exports = function createDashboardI18n(initialLanguage) {
       transcriptTitle:'已记录文本估算',transcriptUser:'用户文本',transcriptAssistant:'回复与思考',transcriptTool:'工具输出',transcriptSystem:'系统文本',transcriptMarkers:'压缩标记记录',transcriptImages:'图像生成步骤',transcriptPartial:'不完整',transcriptLoading:'读取中…',transcriptUnavailable:'不可用',transcriptSaved:'已保存',transcriptBasis:'日志文本估算，非当前上下文或计费用量。不含隐藏提示、媒体和工具调用参数。',
       contextHostLimit:'当前窗口容量（宿主）',contextProviderCapacity:'供应商容量参考',contextCompressionLimit:'压缩触发阈值',contextLimitUnknown:'未知',contextReferenceBasis:'供应商规格参考，不代表当前会话可用容量。',
       contextCompactions:'已压缩',contextCompactionCount:'{n} 次',contextCompactionsTitle:'当前会话已记录的上下文压缩次数：{n} 次',
-      context:'上下文窗口',contextShort:'上下文',contextUsed:'{used}% 已用',contextTokens:'{used} / {max} toks',contextUnknown:'上下文容量不可用',contextUnavailable:'此请求暂无可用上下文统计。',contextBasis:'宿主在最近请求开始时的估计值，非累计 Token，也非流式实时计数。',contextModel:'采样模型',contextLimit:'窗口容量',contextUsage:'已用 Token（估计）',contextSaved:'显示已保存的上下文统计（{time}）。',contextExceeded:'宿主估计值超过返回的窗口容量。',
+      context:'上下文窗口',contextShort:'上下文',contextUsed:'{used}% 已用',contextTokens:'{used} / {max} toks',contextUnknown:'上下文容量不可用',contextUnavailable:'此请求暂无可用上下文统计。',contextBasis:'优先采用最近一次已完成请求的 API 实报 Prompt Token；请求进行中尚未返回用量时回退为宿主预估值。',contextActualLabel:'API 实报',contextEstimateLabel:'宿主预估',contextHostEstShort:'宿主预估 {est}',contextModel:'采样模型',contextLimit:'窗口容量',contextUsage:'已用 Token',contextSaved:'显示已保存的上下文统计（{time}）。',contextExceeded:'实报 Prompt Token 超过宿主返回的窗口容量。',
+      inspectContext:'查看构成',contextInspectorTitle:'上下文构成',contextInspectorAria:'上下文构成详情',catMessages:'对话消息',catSystemTools:'系统工具',catSystemPrompt:'系统提示词',catMcpTools:'MCP 工具',catSkills:'Skills',catRules:'规则与记忆',catSubagents:'子代理',catPlugins:'插件',catOther:'其他',catFree:'剩余空间',kpiSystemTools:'系统与工具',kpiMessages:'对话消息',kpiPeak:'峰值占用',contextTrendTitle:'占用趋势',contextTrendEmpty:'等待请求采样',contextTrendPoint:'第 {index} 次 · {used}（{pct}）',contextTrendReqCount:'{n} 次请求',contextCompactionsTitleShort:'压缩记录',compactionStepLabel:'第 {index} 次后',hostCompositionUnavailable:'宿主未返回系统与工具构成',loadingComposition:'正在读取构成…',noConversationContext:'当前未选择活跃对话',close:'关闭',back:'返回',
+      customizeBar:'自定义底栏',barVisibility:'显示项',barChipSpeed:'速度',barChipCache:'缓存',barPlacement:'底栏位置',barPlacementInline:'行内',barPlacementFooter:'底行',barPrefsSaveFailed:'底栏设置暂时无法保存，请重试。',
       savedStats:'显示已保存的会话统计（{time}）。',saveFailed:'统计暂时无法保存到本地。',
       strip:'Antigrative Dashboard 会话与额度状态条',session:'会话统计',cache:'缓存命中',cacheTitle:'Token 用量',five:'5h 额度',week:'周额度',weekShort:'周',
       modelTime:'模型调用用时',toolTime:'工具调用用时',ttft:'首 token 平均（TTFT）',ttftShort:'首字耗时',latestSpeed:'最新速度',sessionAvg:'会话平均',peakSpeed:'峰值',basisShortResponse:'正文输出',basisShortAll:'总输出',sessionTps:'会话输出速率（TPS）',latest:'最近一次请求',tokens:'正文 / 思考输出',remaining:'剩余',
@@ -90,7 +94,9 @@ module.exports = function createDashboardI18n(initialLanguage) {
       transcriptTitle:'已記錄文字預估',transcriptUser:'使用者文字',transcriptAssistant:'回覆與思考過程',transcriptTool:'工具輸出',transcriptSystem:'系統文字',transcriptMarkers:'壓縮標記記錄',transcriptImages:'圖片生成步驟',transcriptPartial:'部分記錄',transcriptLoading:'載入中…',transcriptUnavailable:'無法提供',transcriptSaved:'已儲存',transcriptBasis:'依記錄文字推算之預估值，非作用中上下文或計費用量。不含隱藏提示詞、媒體檔案與工具呼叫引數。',
       contextHostLimit:'目前視窗容量（宿主環境）',contextProviderCapacity:'供應商規格容量參考',contextCompressionLimit:'觸發壓縮門檻',contextLimitUnknown:'未知',contextReferenceBasis:'模型供應商規格參考值，不代表目前對話的可用容量。',
       contextCompactions:'已壓縮',contextCompactionCount:'{n} 次',contextCompactionsTitle:'目前對話已記錄的上下文壓縮次數：{n} 次',
-      context:'上下文視窗',contextShort:'上下文',contextUsed:'{used}% 已使用',contextTokens:'{used} / {max} toks',contextUnknown:'目前無法取得上下文容量',contextUnavailable:'此請求目前無法取得上下文統計資料。',contextBasis:'宿主環境於最近一次請求發起時的預估值，非累計 Token，亦非串流即時計數。',contextModel:'取樣模型',contextLimit:'視窗容量',contextUsage:'已用 Token（預估）',contextSaved:'顯示已儲存的上下文統計資料（{time}）。',contextExceeded:'宿主預估值已超過回傳的視窗容量。',
+      context:'上下文視窗',contextShort:'上下文',contextUsed:'{used}% 已使用',contextTokens:'{used} / {max} toks',contextUnknown:'目前無法取得上下文容量',contextUnavailable:'此請求目前無法取得上下文統計資料。',contextBasis:'優先採用最近一次已完成請求的 API 實報 Prompt Token；請求進行中尚未回傳用量時回退為宿主預估值。',contextActualLabel:'API 實報',contextEstimateLabel:'宿主預估',contextHostEstShort:'宿主預估 {est}',contextModel:'取樣模型',contextLimit:'視窗容量',contextUsage:'已用 Token',contextSaved:'顯示已儲存的上下文統計資料（{time}）。',contextExceeded:'實報 Prompt Token 已超過宿主回傳的視窗容量。',
+      inspectContext:'檢視構成',contextInspectorTitle:'上下文構成',contextInspectorAria:'上下文構成詳細資料',catMessages:'對話訊息',catSystemTools:'系統工具',catSystemPrompt:'系統提示詞',catMcpTools:'MCP 工具',catSkills:'Skills',catRules:'規則與記憶',catSubagents:'子代理',catPlugins:'外掛',catOther:'其他',catFree:'剩餘空間',kpiSystemTools:'系統與工具',kpiMessages:'對話訊息',kpiPeak:'峰值占用',contextTrendTitle:'占用趨勢',contextTrendEmpty:'等待請求取樣',contextTrendPoint:'第 {index} 次 · {used}（{pct}）',contextTrendReqCount:'{n} 次請求',contextCompactionsTitleShort:'壓縮記錄',compactionStepLabel:'第 {index} 次後',hostCompositionUnavailable:'宿主未回傳系統與工具構成',loadingComposition:'正在讀取構成…',noConversationContext:'目前未選取活躍對話',close:'關閉',back:'返回',
+      customizeBar:'自訂狀態列',barVisibility:'顯示項目',barChipSpeed:'速率',barChipCache:'快取',barPlacement:'狀態列位置',barPlacementInline:'行內',barPlacementFooter:'底行',barPrefsSaveFailed:'狀態列設定暫時無法儲存，請重試。',
       savedStats:'顯示已儲存的對話統計資料（{time}）。',saveFailed:'統計資料暫時無法儲存至本機。',
       strip:'Antigrative Dashboard 對話與配額狀態列',session:'工作階段統計',cache:'快取命中',cacheTitle:'Token 用量',five:'5 小時配額',week:'每週配額',weekShort:'週',
       modelTime:'模型呼叫耗時',toolTime:'工具呼叫耗時',ttft:'首字回應平均時間 (TTFT)',ttftShort:'首字耗時',latestSpeed:'最新速率',sessionAvg:'階段平均',peakSpeed:'峰值',basisShortResponse:'回覆輸出',basisShortAll:'總輸出',sessionTps:'連線階段輸出速率 (TPS)',latest:'最近一次請求',tokens:'回覆內文 / 思考輸出',remaining:'剩餘',
@@ -266,9 +272,18 @@ module.exports = function createDashboardI18n(initialLanguage) {
   const SPEED_STYLES=['minimal','cat'];
   const USAGE_SCOPES=['local','account'];
   const STRIP_MODES=['full','minimal'];
+  const HIDEABLE_BAR_CHIPS=['speed','cache'];
+  const BAR_PLACEMENTS=['inline','footer'];
   function normalizeSpeedStyle(value){return SPEED_STYLES.includes(value)?value:'minimal';}
   function normalizeUsageScope(value){return USAGE_SCOPES.includes(value)?value:'account';}
   function normalizeStripMode(value){return STRIP_MODES.includes(value)?value:'full';}
+  function normalizeBarHidden(value,legacyStripMode=null){
+    if(typeof value==='string'){try{value=JSON.parse(value);}catch{value=null;}}
+    if(Array.isArray(value))return HIDEABLE_BAR_CHIPS.filter(k=>value.includes(k));
+    if(legacyStripMode==='minimal')return [...HIDEABLE_BAR_CHIPS];
+    return [];
+  }
+  function normalizeBarPlacement(value){return BAR_PLACEMENTS.includes(value)?value:'inline';}
   function connectSpeedStyle(options){
     const ctrl=connectChoicePreference({key:'speedStyle',allowed:SPEED_STYLES,fallback:'minimal',...options});
     return {sync:ctrl.sync,choose:ctrl.choose,get style(){return ctrl.value;},get error(){return ctrl.error;},dispose:ctrl.dispose};
@@ -280,6 +295,52 @@ module.exports = function createDashboardI18n(initialLanguage) {
   function connectStripMode(options){
     const ctrl=connectChoicePreference({key:'stripMode',allowed:STRIP_MODES,fallback:'full',...options});
     return {sync:ctrl.sync,choose:ctrl.choose,get mode(){return ctrl.value;},get error(){return ctrl.error;},dispose:ctrl.dispose};
+  }
+  function connectBarHidden({write,initial=null,legacyStripMode=null,cache=()=>{},changed=()=>{}}){
+    let current=normalizeBarHidden(initial,legacyStripMode),epoch=0,writes=0,revision=-1,error=false,disposed=false,queue=Promise.resolve();
+    const same=(a,b)=>a.length===b.length&&a.every((v,i)=>v===b[i]);
+    const notify=()=>{if(!disposed)changed([...current]);};
+    const remember=()=>{try{cache(JSON.stringify(current));}catch{}};
+    function sync(value){
+      if(disposed||writes||!value||typeof value!=='object'||value.error)return;
+      const next=Number.isSafeInteger(value.revision)?value.revision:0;
+      if(next<revision)return;
+      const incoming=Object.hasOwn(value,'barHidden')
+        ? normalizeBarHidden(value.barHidden)
+        : Object.hasOwn(value,'stripMode')
+          ? normalizeBarHidden(null,value.stripMode)
+          : [];
+      if(error&&epoch>0&&!same(incoming,current))return;
+      revision=next;
+      const dirty=!same(incoming,current)||error;error=false;
+      if(!same(incoming,current)){current=incoming;remember();}
+      if(dirty)notify();
+    }
+    function set(nextList){
+      if(disposed)return Promise.resolve();
+      const value=normalizeBarHidden(Array.isArray(nextList)?nextList:[]);
+      const choice=++epoch;current=value;writes++;error=false;remember();notify();
+      const pending=queue.then(async()=>{
+        try{
+          const saved=await write({barHidden:value});
+          if(!saved||saved.error||!Array.isArray(saved.barHidden)||!same(normalizeBarHidden(saved.barHidden),value))throw new Error('Preference acknowledgement differs');
+          revision=Math.max(revision,Number.isSafeInteger(saved.revision)?saved.revision:0);
+          if(choice===epoch)error=false;
+        }catch{if(choice===epoch)error=true;}
+        finally{writes--;notify();}
+      });
+      queue=pending;return pending;
+    }
+    function toggle(chip){
+      if(!HIDEABLE_BAR_CHIPS.includes(chip))return Promise.resolve();
+      const next=current.includes(chip)?current.filter(k=>k!==chip):[...current,chip];
+      return set(next);
+    }
+    return {sync,set,toggle,isHidden:chip=>current.includes(chip),get hidden(){return [...current];},get error(){return error;},dispose(){disposed=true;}};
+  }
+  function connectBarPlacement(options){
+    const ctrl=connectChoicePreference({key:'barPlacement',allowed:BAR_PLACEMENTS,fallback:'inline',...options});
+    return {sync:ctrl.sync,choose:ctrl.choose,get placement(){return ctrl.value;},get error(){return ctrl.error;},dispose:ctrl.dispose};
   }
   // Monotone cubic Hermite spline (Fritsch-Carlson) converted to SVG cubic
   // Beziers. Passes through every sample without overshooting peaks or baseline.
@@ -454,5 +515,5 @@ module.exports = function createDashboardI18n(initialLanguage) {
     const critical=f.remaining<0.1||(f.willExhaust&&f.exhaustInMs!==null&&f.exhaustInMs<(chosen.w==='5h'?3600000:86400000));
     return {pace:f.outlook,delta:f.paceDelta,window:chosen.w,critical,label,title:`${winLabel} · ${label}`};
   }
-  return {mountLanguagePicker,normalizeSpeedStyle,connectSpeedStyle,normalizeUsageScope,connectUsageScope,normalizeStripMode,connectStripMode,smoothCurve,minimalTrail,t,rateNote,quotaGroupKind,quotaGroupLabel,chooseQuotaGroup,quotaWindows,quotaRemaining,shortEta,quotaForecast,groupQuotaPace,countdown,elapsed,resetDate,errorMessage,connectPreferences,get language(){return language;},setLanguage(value){language=value==='zh-CN'||value==='zh-TW'?value:'en';if(language!=='en')lastZh=language;},toggle(){language=language==='en'?(lastZh||'zh-TW'):'en';return language;}};
+  return {mountLanguagePicker,normalizeSpeedStyle,connectSpeedStyle,normalizeUsageScope,connectUsageScope,normalizeStripMode,connectStripMode,normalizeBarHidden,connectBarHidden,normalizeBarPlacement,connectBarPlacement,smoothCurve,minimalTrail,t,rateNote,quotaGroupKind,quotaGroupLabel,chooseQuotaGroup,quotaWindows,quotaRemaining,shortEta,quotaForecast,groupQuotaPace,countdown,elapsed,resetDate,errorMessage,connectPreferences,get language(){return language;},setLanguage(value){language=value==='zh-CN'||value==='zh-TW'?value:'en';if(language!=='en')lastZh=language;},toggle(){language=language==='en'?(lastZh||'zh-TW'):'en';return language;}};
 };

@@ -186,6 +186,8 @@ test('only trusted preference requests can persist supported language settings',
   await request({usageGuideDismissed:true});assert.deepEqual(writes.at(-1),{usageGuideDismissed:true});
   await request({stripMode:'minimal'});assert.deepEqual(writes.at(-1),{stripMode:'minimal'});
   await request({stripMode:'minimal',extra:'nope'});assert.equal(writes.length,4);
+  await request({barHidden:['speed'],barPlacement:'footer'});assert.deepEqual(writes.at(-1),{barHidden:['speed'],barPlacement:'footer'});
+  await request({barHidden:['speed'],extra:'nope'});assert.equal(writes.length,5);
   await request({});assert.ok(connection.calls.some(call=>call.params.expression?.includes('"language":"zh-CN"')));await ui.stop();
 });
 
