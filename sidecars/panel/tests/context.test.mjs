@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { actualPromptTokens, contextMetrics, safeContext, formatModelName, modelContextReference, modelContextCapacity, modelCompressionLimit } from '../context.mjs';
 import { trajectoryMetrics } from '../metrics.mjs';
+import { DiskStatistics } from '../disk-statistics.mjs';
 import { SessionHistory, safeMetrics } from '../history.mjs';
 import { MetricsStore } from '../store.mjs';
 
@@ -256,4 +257,71 @@ test('safeContext and history round-trips preserve actual usage and host estimat
  assert.equal(legacy.estimated,true);
  assert.equal(legacy.hostEstimatedTokens,112000);
  assert.equal(legacy.usedFraction,112000/256000);
+});
+
+test('failed trailing quota-limit attempt does not override prior API-reported context when not running (Issue #36)',async t=>{
+ const completed={
+  stepIndices:[1],
+  chatModel:{
+   modelDisplayName:'Gemini 4 Neon (High)',
+   usage:{messageId:'m1',inputTokens:'6000',cacheReadTokens:'400000',cacheWriteTokens:'0',outputTokens:'500',responseOutputTokens:'500',apiProvider:'API_PROVIDER_GOOGLE_GEMINI'},
+   streamingDuration:'3s',
+   chatStartMetadata:{createdAt:'2026-12-04T06:00:00Z',contextWindowMetadata:{estimatedTokensUsed:580000,maxContextTokens:512000}},
+  },
+ };
+ const failedAttempt={
+  chatModel:{
+   modelDisplayName:'Gemini 4 Neon (High)',
+   chatStartMetadata:{createdAt:'2026-12-04T06:05:00Z',contextWindowMetadata:{estimatedTokensUsed:600500,maxContextTokens:512000}},
+  },
+ };
+ const zeroUsageFailed={
+  chatModel:{
+   modelDisplayName:'Gemini 4 Neon (High)',
+   usage:{inputTokens:'0',cacheReadTokens:'0',cacheWriteTokens:'0',outputTokens:'0'},
+   chatStartMetadata:{createdAt:'2026-12-04T06:06:00Z',contextWindowMetadata:{estimatedTokensUsed:600500,maxContextTokens:512000}},
+  },
+ };
+
+ for(const status of ['CASCADE_RUN_STATUS_IDLE','CASCADE_RUN_STATUS_FAILED','CASCADE_RUN_STATUS_CANCELLED',null]){
+  const res=trajectoryMetrics({status,trajectory:{cascadeId:id,generatorMetadata:[completed,failedAttempt]}});
+  assert.equal(res.context.usedTokens,406000,`status=${status}`);
+  assert.equal(res.context.maxTokens,512000);
+  assert.equal(res.context.estimated,false);
+  assert.equal(res.context.source,'Antigravity request usage');
+  assert.equal(res.context.hostEstimatedTokens,580000);
+  assert.equal(res.context.sampledAt,'2026-12-04T06:00:00.000Z');
+ }
+
+ // Zero-input empty failed attempt must also fall back to prior completed usage when idle.
+ const afterZero=trajectoryMetrics({status:'CASCADE_RUN_STATUS_IDLE',trajectory:{cascadeId:id,generatorMetadata:[completed,zeroUsageFailed]}});
+ assert.equal(afterZero.context.usedTokens,406000);
+ assert.equal(afterZero.context.estimated,false);
+
+ // Actively RUNNING trailing request still shows host pre-request estimate until usage arrives.
+ const running=trajectoryMetrics({status:'CASCADE_RUN_STATUS_RUNNING',trajectory:{cascadeId:id,generatorMetadata:[completed,failedAttempt]}});
+ assert.equal(running.context.usedTokens,600500);
+ assert.equal(running.context.estimated,true);
+ assert.equal(running.context.source,'Antigravity context window metadata');
+
+ // If no completed request ever produced usage, keep falling back to the host estimate even when idle.
+ const firstOnly=trajectoryMetrics({status:'CASCADE_RUN_STATUS_IDLE',trajectory:{cascadeId:id,generatorMetadata:[failedAttempt]}});
+ assert.equal(firstOnly.context.usedTokens,600500);
+ assert.equal(firstOnly.context.estimated,true);
+
+ // DiskStatistics background worker path must match foreground trajectoryMetrics.
+ const directory=await mkdtemp(join(tmpdir(),'ag-context-disk-'));t.after(()=>rm(directory,{recursive:true,force:true}));
+ const disk=new DiskStatistics({file:join(directory,'stats.sqlite'),conversationId:id});
+ try{
+  disk.addStep(0,{type:'CORTEX_STEP_TYPE_USER_INPUT'});
+  disk.addStep(1,{type:'CORTEX_STEP_TYPE_PLANNER_RESPONSE'});
+  disk.addGenerator(0,completed);
+  disk.addGenerator(1,failedAttempt);
+  const {metrics:diskMetrics}=disk.finish({status:'CASCADE_RUN_STATUS_IDLE',numTotalSteps:2,numTotalGeneratorMetadata:2});
+  assert.equal(diskMetrics.context.usedTokens,406000);
+  assert.equal(diskMetrics.context.estimated,false);
+  assert.deepEqual(diskMetrics.contextTrend.points,[{usedTokens:406000,maxTokens:512000}]);
+ }finally{
+  disk.close();
+ }
 });

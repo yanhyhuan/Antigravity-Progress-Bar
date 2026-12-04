@@ -1,5 +1,5 @@
 // Pure transforms. No credentials, prompts, or message text enter the public result.
-import { contextMetrics } from './context.mjs';
+import { contextMetrics, hasActualContextUsage, isRunningStatus } from './context.mjs';
 import { contextTrendMetrics } from './composition.mjs';
 import { classifyRates, RATE_VERSION, RATE_REASONS } from './rate-quality.mjs';
 export function seconds(value) {
@@ -66,13 +66,19 @@ export function trajectoryMetrics(response, storage = null) {
   const counts = { input: 0, output: 0, responseOutput: 0, thinkingOutput: 0, cacheRead: 0, cacheWrite: 0 };
   let modelSeconds = 0, ttftSeconds = 0, ttftSamples = 0, missingTiming = 0;
   const cache = { inputTokens:0, cachedTokens:0, cacheWriteTokens:0, uncachedTokens:0, outputTokens:0, measuredRequests:0, missingRequests:0 };
+  let latestCacheHitRate = null;
   // Token availability is independent of cache-ratio availability. In particular,
   // a historical request may retain output usage but lack normalized input data.
   const tokens = { inputTokens:0, cachedTokens:0, cacheWriteTokens:0, uncachedTokens:0, outputTokens:0,
     measuredRequests:0, inputRequests:0, outputRequests:0, missingInputRequests:0, missingOutputRequests:0,
     uncachedRequests:0, cachedRequests:0, cacheWriteRequests:0 };
+  let lastChat = null, lastActualChat = null;
   for (const [index, generator] of generators.entries()) {
-    const chat = generator.chatModel;
+    const chat = generator?.chatModel;
+    if (chat && typeof chat === 'object' && !Array.isArray(chat)) {
+      lastChat = chat;
+      if (hasActualContextUsage(chat)) lastActualChat = chat;
+    }
     if (!chat?.usage) continue;
     const usage = chat.usage;
     // IDE executionId identifies a planner run/turn, not an individual model
@@ -93,6 +99,7 @@ export function trajectoryMetrics(response, storage = null) {
       for(const key of ['inputTokens','cachedTokens','cacheWriteTokens','uncachedTokens'])cache[key]+=cached[key];
       cache.outputTokens+=tokenCount(usage.outputTokens)??0;
       cache.measuredRequests++;
+      if(cached.inputTokens>0)latestCacheHitRate=cached.cachedTokens/cached.inputTokens;
     } else cache.missingRequests++;
     const output = tokenCount(usage.outputTokens);
     // These fields come from the local normalized ModelUsageStats contract,
@@ -169,7 +176,15 @@ export function trajectoryMetrics(response, storage = null) {
   const tools = steps.filter(s => /SEARCH_WEB|BROWSE|RUN_COMMAND|COMMAND|READ|WRITE|EDIT|CODE_ACTION|TOOL|MCP|LIST|GREP|VIEW|FIND|TERMINAL/i.test(String(s.type || '')) || s.metadata?.toolCall);
   const toolSeconds = storage ? storage.toolSeconds() : unionSeconds(tools.map(s => [Date.parse(s.metadata.startedAt || s.metadata.createdAt), Date.parse(s.metadata.completedAt)]));
   const latest = samples.at(-1) || null;
-  const lastChat = storage ? storage.lastChat() : [...generators].reverse().find(g => g.chatModel)?.chatModel;
+  if (!lastChat && storage?.lastChat) lastChat = storage.lastChat();
+  const lastHasHostEstimate = tokenCount(lastChat?.chatStartMetadata?.contextWindowMetadata?.estimatedTokensUsed) !== null;
+  // When a non-running conversation ends with a failed/aborted attempt that
+  // carries only a pre-request host estimate (no valid API usage), retain the
+  // most recent completed request's API-reported context instead of jumping to
+  // the inflated pre-request estimate.
+  const contextChat = lastChat && !hasActualContextUsage(lastChat) && lastHasHostEstimate && !isRunningStatus(response.status) && lastActualChat
+    ? lastActualChat
+    : lastChat;
   let lastActiveMs = NaN;
   const considerTime = value => {
     if (typeof value !== 'string') return;
@@ -194,19 +209,19 @@ export function trajectoryMetrics(response, storage = null) {
     requests: ids.size, measuredRequests: acceptedCount, missingTiming, excludedTiming, rateWarnings, timingReasons, rateVersion: RATE_VERSION, counts,
     tokens:{...tokens,totalTokens,
       complete:tokens.missingInputRequests===0&&tokens.missingOutputRequests===0&&inputParts.every(value=>value!==null)&&tokens.outputTokens!==null&&totalTokens!==null},
-    cache:{...cache,totalTokens:cache.inputTokens+cache.outputTokens,hitRate:cache.inputTokens>0?cache.cachedTokens/cache.inputTokens:null,complete:cache.missingRequests===0},
+    cache:{...cache,totalTokens:cache.inputTokens+cache.outputTokens,hitRate:cache.inputTokens>0?cache.cachedTokens/cache.inputTokens:null,latestHitRate:latestCacheHitRate,complete:cache.missingRequests===0},
     tps: streamingSeconds > 0 ? sampledTokens / streamingSeconds : null, latestTps: latest?.status === 'ok' ? latest.tps : null,
     peakTps, recentTps, lastActiveAt,
     latestRateStatus: latest?.status ?? 'missing',
     rateBasis: basisSamples.length && basisSamples.every(s => s.basis === 'response') ? 'response' : 'all-output',
     streamingSeconds, modelSeconds, toolSeconds, ttftSeconds: ttftSamples ? ttftSeconds / ttftSamples : null,
     latestShortSample: latest?.status === 'ok' && latest.duration < 1, model: latest?.model || null,
-    context: contextMetrics(lastChat?.chatStartMetadata?.contextWindowMetadata, {
-      usage: lastChat?.usage,
-      model:lastChat?.modelDisplayName || lastChat?.responseModel || String(lastChat?.model || ''),
-      sampledAt:lastChat?.chatStartMetadata?.createdAt,
+    context: contextMetrics(contextChat?.chatStartMetadata?.contextWindowMetadata, {
+      usage: contextChat?.usage,
+      model: contextChat?.modelDisplayName || contextChat?.responseModel || String(contextChat?.model || ''),
+      sampledAt: contextChat?.chatStartMetadata?.createdAt,
     }),
-    contextTrend: contextTrendMetrics(steps, generators),
+    contextTrend: contextTrendMetrics(steps, generators, { status: response.status }),
     complete: Number(response.numTotalGeneratorMetadata ?? generators.length) === generators.length,
   };
 }

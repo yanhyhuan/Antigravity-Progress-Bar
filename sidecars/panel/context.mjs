@@ -87,6 +87,17 @@ export function actualPromptTokens(usage){
  if(read===null||write===null)return null;
  return count(input+read+write);
 }
+export function isRunningStatus(status){
+ return /RUNNING|IN_PROGRESS/i.test(String(status||''));
+}
+export function hasActualContextUsage(chat){
+ if(!chat||typeof chat!=='object'||Array.isArray(chat))return false;
+ const actual=actualPromptTokens(chat.usage);
+ if(actual===null)return false;
+ const meta=chat.chatStartMetadata?.contextWindowMetadata;
+ const hostEstimatedTokens=meta&&typeof meta==='object'&&!Array.isArray(meta)?count(meta.estimatedTokensUsed):null;
+ return actual>0||!(hostEstimatedTokens>0);
+}
 function buildContext({usedTokens,rawMax,hostEstimatedTokens,model,sampledAt,source,estimated}){
  const maxTokens=rawMax>0?rawMax:null,reference=modelContextReference(model);
  return {

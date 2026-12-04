@@ -245,3 +245,33 @@ test('barHidden and barPlacement persist independently, validate strictly, and m
   assert.equal(placeCtrl.placement,'footer');
   placeCtrl.dispose();
 });
+
+test('cacheRateMode persists independently, validates strictly, and syncs through connectCacheRateMode',async t=>{
+  const {file,store}=await fixture(t);
+  const language=create(null);
+  assert.equal(language.normalizeCacheRateMode(undefined),'avg');
+  assert.equal(language.normalizeCacheRateMode('latest'),'latest');
+  assert.equal(language.normalizeCacheRateMode('invalid'),'avg');
+
+  await store.set({cacheRateMode:'latest'});
+  let saved=await new PreferencesStore({file}).get();
+  assert.equal(saved.cacheRateMode,'latest');
+  await store.set({cacheRateMode:'avg'});
+  saved=await new PreferencesStore({file}).get();
+  assert.equal(saved.cacheRateMode,'avg');
+  for(const bad of [{cacheRateMode:'median'},{cacheRateMode:null},{cacheRateMode:1}])await assert.rejects(store.set(bad));
+
+  let revision=1;
+  const ctrl=language.connectCacheRateMode({
+    initial:'avg',
+    write:async input=>({language:null,cacheRateMode:input.cacheRateMode,revision:++revision}),
+  });
+  assert.equal(ctrl.mode,'avg');
+  await ctrl.choose('latest');
+  assert.equal(ctrl.mode,'latest');
+  ctrl.sync({language:null,cacheRateMode:'avg',revision:1});
+  assert.equal(ctrl.mode,'latest','stale poll must not undo newer mode choice');
+  ctrl.sync({language:null,cacheRateMode:'avg',revision:5});
+  assert.equal(ctrl.mode,'avg');
+  ctrl.dispose();
+});

@@ -4,7 +4,7 @@ import {collectionFailure} from './collection-state.mjs';
 import { createHash } from 'node:crypto';
 import { AntigravityClient, isRestrictedRpcError } from './client.mjs';
 import { quotaMetrics, trajectoryMetrics } from './metrics.mjs';
-import { hostContextUsageMetrics, tokenBaseDrilldownMetrics, combineContextComposition } from './composition.mjs';
+import { hostContextUsageMetrics, tokenBaseDrilldownMetrics, combineContextComposition, contextTrendMetrics, safeContextTrend, DEFAULT_TREND_POINTS, MAX_FULL_TREND_POINTS } from './composition.mjs';
 import { SessionHistory, usableMetrics, reconcileMetrics, safeMetrics } from './history.mjs';
 import { TranscriptReader } from './transcript.mjs';
 import {DelegatedUsage} from './delegated-usage.mjs';
@@ -44,6 +44,7 @@ export class MetricsStore {
   summariesAt = 0;
   sessions = new Map();
   compositionCache = new Map();
+  fullTrends = new Map();
   persistenceError = null;
   usagePersistenceError = false;
   usagePersistenceFailures = new Set();
@@ -76,6 +77,21 @@ export class MetricsStore {
     this.sessions.set(id,entry);
     this.trimSessions(id);
   }
+  rememberFullTrend(id,trend){
+    if(!id)return;
+    const key=id.toLowerCase();
+    if(!trend||!Array.isArray(trend.points)||trend.points.length<=DEFAULT_TREND_POINTS){
+      this.fullTrends.delete(key);
+      return;
+    }
+    this.fullTrends.delete(key);
+    this.fullTrends.set(key,trend);
+    while(this.fullTrends.size>4){
+      const oldest=this.fullTrends.keys().next().value;
+      if(oldest===key)break;
+      this.fullTrends.delete(oldest);
+    }
+  }
 
   async cachedSession(id) {
     if (!this.owned() || !GUID.test(id)) return null;
@@ -102,6 +118,7 @@ export class MetricsStore {
     this.quotaAt = 0;
     this.sessions.clear();
     this.compositionCache.clear();
+    this.fullTrends.clear();
     this.summaries = [];
     this.summariesAt = 0;
     this.clearUsagePersistenceErrors();
@@ -182,7 +199,8 @@ export class MetricsStore {
     const previousTask=safeTaskUsage(entry.data?.previousTaskUsage)||safeTaskUsage(entry.data?.taskUsage);
     if(previousTask)fresh.previousTaskUsage=previousTask;
     if(fresh.delegatedConversations.length||result.delegatedTruncated){
-      fresh.taskUsage={tokens:{...fresh.tokens,outputAvailable:fresh.tokens.outputRequests>0,complete:false},cache:{...fresh.cache,complete:false},ownTokens:fresh.tokens.totalTokens,subagentTokens:0,subagents:Math.max(1,fresh.delegatedConversations.length),loadedSubagents:0,state:'partial',complete:false};
+      const {latestHitRate:_latestHitRate,...taskCache}=fresh.cache;
+      fresh.taskUsage={tokens:{...fresh.tokens,outputAvailable:fresh.tokens.outputRequests>0,complete:false},cache:{...taskCache,complete:false},ownTokens:fresh.tokens.totalTokens,subagentTokens:0,subagents:Math.max(1,fresh.delegatedConversations.length),loadedSubagents:0,state:'partial',complete:false};
     }
     if(this.onBackgroundResult){
       try{await this.onBackgroundResult(scope,id,database,{isCurrent:current});if(current()){this.setUsagePersistenceError('background:'+id,false);entry.backgroundUsageComplete=true;}}
@@ -190,6 +208,9 @@ export class MetricsStore {
     }
     if(!current())return;
     entry.data={...reconcileMetrics(entry.data,fresh,entry.savedAt||null),...(previousTask?{previousTaskUsage:previousTask}:{}),conversationId:id};entry.collection=null;entry.backgroundRevision=revision;entry.backgroundCheckedAt=Date.now();entry.backgroundCompletedAt=Date.now();entry.backgroundReady=true;entry.updatedAt=Date.now();entry.lastSuccessAt=new Date().toISOString();
+    const bgFullTrend=result?.fullContextTrend?safeContextTrend(result.fullContextTrend,{maxPoints:MAX_FULL_TREND_POINTS}):null;
+    if(bgFullTrend)this.rememberFullTrend(id,bgFullTrend);
+    else this.fullTrends.delete(id);
     try{const saved=await this.history.save(scope,id,entry.data,{isCurrent:current});if(saved&&current())entry.savedAt=saved.savedAt;}catch{if(current())this.persistenceError='统计暂时无法保存到本地';}
   }
   startBackground(scope,id,entry,current,force=false){
@@ -237,6 +258,12 @@ export class MetricsStore {
       if (!current()) throw new Error('后台已重新连接，请等待刷新');
       entry.collection=null;entry.lastSuccessAt=new Date().toISOString();
       const fresh = trajectoryMetrics(raw);
+      if (fresh.contextTrend && fresh.contextTrend.totalRequests > fresh.contextTrend.points.length) {
+        const fullTrend = contextTrendMetrics(raw?.trajectory?.steps, raw?.trajectory?.generatorMetadata, { maxPoints: MAX_FULL_TREND_POINTS, status: raw?.status });
+        this.rememberFullTrend(id, fullTrend);
+      } else {
+        this.fullTrends.delete(id);
+      }
       fresh.delegatedConversations=[...new Set([...delegatedIds(id,raw,this.client.reader?.summaries||{}),...(entry.data?.delegatedConversations||[])])].slice(0,128);
       fresh.taskUsage=this.delegated.request(scope,id,raw,{saved:entry.data?.taskUsage,knownIds:fresh.delegatedConversations,force,isCurrent:current});
       // Optional background I/O cannot delay or fail the core metrics request.
@@ -308,13 +335,13 @@ export class MetricsStore {
   }
 
   async snapshot({ conversationId, force = false, quotaRefresh = false, selectLatest = true, includeComposition = false } = {}) {
-    let connection = 'live', error = null, speed = null, sessionError = null, collection = null, contextComposition = null;
+    let connection = 'live', error = null, speed = null, sessionError = null, collection = null, contextComposition = null, fullContextTrend = null;
     try {
       if (!this.owned()) throw new Error('后台已重新连接，请等待刷新');
       const server = await this.client.discover();
       if (!this.owned()) throw new Error('后台已重新连接，请等待刷新');
       if (server.pid !== this.serverPid) {
-        this.epoch++; this.background?.reset();this.delegated.reset();this.transcripts?.reset(); this.quota = null; this.quotaAt = 0; this.sessions.clear(); this.compositionCache.clear(); this.identity = null; this.identityAt = 0; this.summaries = []; this.summariesAt = 0; this.serverPid = server.pid;this.clearUsagePersistenceErrors();
+        this.epoch++; this.background?.reset();this.delegated.reset();this.transcripts?.reset(); this.quota = null; this.quotaAt = 0; this.sessions.clear(); this.compositionCache.clear(); this.fullTrends.clear(); this.identity = null; this.identityAt = 0; this.summaries = []; this.summariesAt = 0; this.serverPid = server.pid;this.clearUsagePersistenceErrors();
       }
       try { await this.refreshQuota(force || quotaRefresh); }
       catch (e) { connection = this.quota ? 'stale' : 'offline'; error = e.message; }
@@ -335,11 +362,33 @@ export class MetricsStore {
         if(entry?.collection||this.background?.state(selected.toLowerCase()))collection={...entry?.collection,...this.background?.state(selected.toLowerCase()),freshness:usableMetrics(speed)?'saved':'unavailable',lastSuccessAt:entry.lastSuccessAt||null};
         if (GUID.test(selected)) {
           if (includeComposition === true) {
-            contextComposition = await this.contextComposition(selected, {
-              force,
-              steps: speed?.steps ?? null,
-              requests: speed?.requests ?? null,
-            }).catch(() => null);
+            const key = selected.toLowerCase();
+            const trendPromise = (async () => {
+              let cachedFull = this.fullTrends.get(key) || null;
+              const baseTotal = speed?.contextTrend?.totalRequests || 0;
+              const basePoints = speed?.contextTrend?.points?.length || 0;
+              if ((!cachedFull || cachedFull.totalRequests < baseTotal) && baseTotal > basePoints && !entry?.backgroundOnly && typeof this.client.trajectory === 'function') {
+                const raw = await this.client.trajectory(selected, { force: false, summaryTtlMs: 12000 }).catch(() => null);
+                if (raw && this.owned()) {
+                  const computed = contextTrendMetrics(raw?.trajectory?.steps, raw?.trajectory?.generatorMetadata, { maxPoints: MAX_FULL_TREND_POINTS, status: raw?.status });
+                  if (computed) {
+                    this.rememberFullTrend(key, computed);
+                    cachedFull = computed;
+                  }
+                }
+              }
+              return cachedFull && cachedFull.points.length > basePoints ? cachedFull : null;
+            })();
+            const [compResult, trendResult] = await Promise.all([
+              this.contextComposition(selected, {
+                force,
+                steps: speed?.steps ?? null,
+                requests: speed?.requests ?? null,
+              }).catch(() => null),
+              trendPromise.catch(() => null),
+            ]);
+            contextComposition = compResult;
+            fullContextTrend = trendResult;
           } else {
             contextComposition = this.compositionCache.get(selected.toLowerCase())?.value || null;
           }
@@ -359,10 +408,12 @@ export class MetricsStore {
     return {
       connection, error, sessionError, collection, serverTime: new Date().toISOString(),
       quotaUpdatedAt: this.quotaAt ? new Date(this.quotaAt).toISOString() : null,
-      groups: this.quota || [], speed, contextComposition, conversations: this.summaries,
+      groups: this.quota || [], speed, contextComposition,
+      ...(fullContextTrend ? { fullContextTrend } : {}),
+      conversations: this.summaries,
       persistenceError: this.persistenceError,
       source: 'Antigravity local API',
     };
   }
-  dispose(){this.disposed=true;this.background?.dispose();this.delegated.dispose();this.transcripts?.reset();this.sessions.clear();this.compositionCache.clear();this.epoch++;}
+  dispose(){this.disposed=true;this.background?.dispose();this.delegated.dispose();this.transcripts?.reset();this.sessions.clear();this.compositionCache.clear();this.fullTrends.clear();this.epoch++;}
 }

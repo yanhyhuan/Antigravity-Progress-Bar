@@ -1,5 +1,6 @@
 // Pure transforms for context composition and per-session occupancy trends.
 // No credentials, prompts, or message text enter the public result.
+import { actualPromptTokens, isRunningStatus } from './context.mjs';
 
 const count = value => (typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value))) && Number.isSafeInteger(Number(value)) && Number(value) >= 0 ? Number(value) : null;
 const cleanText = (value, max = 160) => typeof value === 'string'
@@ -41,6 +42,9 @@ export const COMPOSITION_GROUP_ORDER = [
   'other',
 ];
 
+export const DEFAULT_TREND_POINTS = 64;
+export const MAX_FULL_TREND_POINTS = 2048;
+
 function isCompactionStep(step) {
   const type = String(step?.type || '');
   if (/COMPACTION|CONTEXT_COMPACTION/.test(type)) return true;
@@ -48,13 +52,33 @@ function isCompactionStep(step) {
   return false;
 }
 
-// Extract bounded per-request context occupancy points and compaction markers
-// directly from already-fetched trajectory steps and generatorMetadata.
-// Adds zero RPC calls and zero polling overhead.
-export function contextTrendMetrics(steps = [], generators = [], { maxPoints = 64 } = {}) {
-  const points = [];
+function isUserInputStep(step) {
+  return /USER_INPUT/.test(String(step?.type || ''));
+}
+
+function requestCacheHitRate(usage) {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return null;
+  const input = count(usage.inputTokens);
+  if (input === null) return null;
+  if ((usage.cacheReadTokens !== undefined && count(usage.cacheReadTokens) === null) ||
+      (usage.cacheWriteTokens !== undefined && count(usage.cacheWriteTokens) === null)) return null;
+  const read = count(usage.cacheReadTokens) ?? 0;
+  const write = count(usage.cacheWriteTokens) ?? 0;
+  const total = count(input + read + write);
+  if (total === null || total <= 0 || read + write > total) return null;
+  const provider = String(usage.apiProvider || '');
+  if (!/GOOGLE_GEMINI|OPENAI|ANTHROPIC/.test(provider)) return null;
+  return Math.round((read / total) * 10000) / 10000;
+}
+
+// Extract bounded per-request context occupancy points, cache hit rates,
+// user-turn anchors, and compaction markers directly from already-fetched
+// trajectory steps and generatorMetadata. Adds zero RPC calls and zero polling overhead.
+export function contextTrendMetrics(steps = [], generators = [], { maxPoints = DEFAULT_TREND_POINTS, status = null } = {}) {
+  const rawPoints = [];
   const seen = new Set();
   let lastMaxTokens = null;
+  let lastChatIndex = -1;
 
   const iterable = v => Boolean(v && typeof v !== 'string' && typeof v[Symbol.iterator] === 'function');
 
@@ -63,6 +87,8 @@ export function contextTrendMetrics(steps = [], generators = [], { maxPoints = 6
     for (const generator of generators) {
       const chat = generator?.chatModel;
       if (!chat || typeof chat !== 'object') { index++; continue; }
+      const chatIndex = index;
+      lastChatIndex = chatIndex;
       const usage = chat.usage;
       const id = usage?.responseId ? `response:${usage.apiProvider || ''}:${usage.responseId}`
         : usage?.messageId ? `message:${usage.messageId}` : `index:${index}`;
@@ -75,63 +101,110 @@ export function contextTrendMetrics(steps = [], generators = [], { maxPoints = 6
       const cwmMax = count(cwm?.maxContextTokens);
       if (cwmMax > 0) lastMaxTokens = cwmMax;
 
-      let actualUsed = null;
-      if (usage && typeof usage === 'object' && !Array.isArray(usage)) {
-        const input = count(usage.inputTokens);
-        const read = usage.cacheReadTokens === undefined ? 0 : count(usage.cacheReadTokens);
-        const write = usage.cacheWriteTokens === undefined ? 0 : count(usage.cacheWriteTokens);
-        if (input !== null && read !== null && write !== null) {
-          actualUsed = count(input + read + write);
-        }
-      }
+      const actualUsed = actualPromptTokens(usage);
       const useActual = actualUsed !== null && (actualUsed > 0 || !(cwmUsed > 0));
       const usedTokens = useActual ? actualUsed : cwmUsed;
       if (usedTokens === null) continue;
 
+      const cacheHit = useActual ? requestCacheHitRate(usage) : null;
       const indices = Array.isArray(generator.stepIndices)
         ? generator.stepIndices.filter(n => Number.isInteger(n) && n >= 0)
         : [];
       const maxTokens = cwmMax > 0 ? cwmMax : lastMaxTokens;
-      points.push({
+      rawPoints.push({
         usedTokens,
         maxTokens: maxTokens > 0 ? maxTokens : null,
+        cacheHit,
         anchor: indices.length ? Math.min(...indices) : null,
+        actual: useActual,
+        chatIndex,
       });
     }
   }
+
+  const hasAnyActual = rawPoints.some(p => p.actual);
+  const running = isRunningStatus(status);
+  // Ignore failed/aborted historical attempts that carry only a pre-request
+  // host estimate once any API-reported usage exists; keep the trailing
+  // estimate only while the request is actively running.
+  const points = hasAnyActual
+    ? rawPoints.filter(p => p.actual || (running && p.chatIndex === lastChatIndex))
+    : rawPoints;
 
   if (!points.length) return null;
 
+  let monotonicAnchors = true;
+  let prevAnchor = -1;
+  for (const p of points) {
+    if (p.anchor !== null) {
+      if (p.anchor < prevAnchor) { monotonicAnchors = false; break; }
+      prevAnchor = p.anchor;
+    }
+  }
+  let anchorPtr = 0;
+  const findPointAfter = stepIdx => {
+    if (monotonicAnchors) {
+      while (anchorPtr < points.length && (points[anchorPtr].anchor === null || points[anchorPtr].anchor <= stepIdx)) {
+        anchorPtr++;
+      }
+      return anchorPtr < points.length ? anchorPtr : -1;
+    }
+    return points.findIndex(p => p.anchor !== null && p.anchor > stepIdx);
+  };
+
   const compactions = [];
+  const turns = [];
   if (iterable(steps)) {
     let i = 0;
+    let turnCount = 0;
     for (const step of steps) {
       const stepIdx = i++;
-      if (!isCompactionStep(step)) continue;
-      let at = points.findIndex(p => p.anchor !== null && p.anchor > stepIdx);
-      if (at === -1) at = points.length;
-      const beforePt = at > 0 ? points[at - 1] : null;
-      const afterPt = at < points.length ? points[at] : null;
-      // Avoid duplicate markers at the exact same point index from adjacent checkpoint rows.
-      if (compactions.length && compactions.at(-1).pointIndex === at) continue;
-      compactions.push({
-        pointIndex: at,
-        beforeTokens: beforePt ? beforePt.usedTokens : null,
-        afterTokens: afterPt ? afterPt.usedTokens : null,
-        maxTokens: (beforePt?.maxTokens || afterPt?.maxTokens || lastMaxTokens) ?? null,
-      });
+      if (isCompactionStep(step)) {
+        let at = findPointAfter(stepIdx);
+        if (at === -1) at = points.length;
+        const beforePt = at > 0 ? points[at - 1] : null;
+        const afterPt = at < points.length ? points[at] : null;
+        // Avoid duplicate markers at the exact same point index from adjacent checkpoint rows.
+        if (compactions.length && compactions.at(-1).pointIndex === at) continue;
+        compactions.push({
+          pointIndex: at,
+          beforeTokens: beforePt ? beforePt.usedTokens : null,
+          afterTokens: afterPt ? afterPt.usedTokens : null,
+          maxTokens: (beforePt?.maxTokens || afterPt?.maxTokens || lastMaxTokens) ?? null,
+        });
+        continue;
+      }
+      if (isUserInputStep(step)) {
+        turnCount++;
+        const at = findPointAfter(stepIdx);
+        if (at === -1) continue;
+        if (turns.length && turns.at(-1).pointIndex === at) turns.at(-1).turn = turnCount;
+        else turns.push({ pointIndex: at, turn: turnCount });
+      }
     }
   }
 
-  const limit = Number.isInteger(maxPoints) && maxPoints > 0 ? Math.min(128, maxPoints) : 64;
+  const limit = Number.isInteger(maxPoints) && maxPoints > 0
+    ? Math.min(MAX_FULL_TREND_POINTS, maxPoints)
+    : DEFAULT_TREND_POINTS;
+  const compactionLimit = limit <= DEFAULT_TREND_POINTS ? 32 : 256;
   const offset = Math.max(0, points.length - limit);
-  const slicedPoints = points.slice(offset).map(p => ({
+  const sliced = points.slice(offset);
+  const slicedPoints = sliced.map(p => ({
     usedTokens: p.usedTokens,
     maxTokens: p.maxTokens,
   }));
+  const slicedCacheHits = sliced.map(p => p.cacheHit);
+  const hasCacheHits = slicedCacheHits.some(v => v !== null);
+  const slicedTurns = turns
+    .filter(item => item.pointIndex >= offset)
+    .map(item => ({
+      pointIndex: item.pointIndex - offset,
+      turn: item.turn,
+    }));
   const slicedCompactions = compactions
     .filter(c => c.pointIndex >= offset)
-    .slice(-32)
+    .slice(-compactionLimit)
     .map(c => ({
       pointIndex: c.pointIndex - offset,
       beforeTokens: c.beforeTokens,
@@ -144,35 +217,73 @@ export function contextTrendMetrics(steps = [], generators = [], { maxPoints = 6
     totalRequests: points.length,
     totalCompactions: compactions.length,
     points: slicedPoints,
+    ...(hasCacheHits ? { cacheHits: slicedCacheHits } : {}),
+    ...(slicedTurns.length ? { turns: slicedTurns } : {}),
     compactions: slicedCompactions,
   };
 }
 
-export function safeContextTrend(value) {
+export function safeContextTrend(value, { maxPoints = DEFAULT_TREND_POINTS } = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   if (value.version !== undefined && value.version !== 1) return null;
   if (!Array.isArray(value.points) || !value.points.length) return null;
+  const limit = Number.isInteger(maxPoints) && maxPoints > 0
+    ? Math.min(MAX_FULL_TREND_POINTS, maxPoints)
+    : DEFAULT_TREND_POINTS;
+  const compactionLimit = limit <= DEFAULT_TREND_POINTS ? 32 : 256;
+  const rawPoints = value.points;
+  const sliceStart = Math.max(0, rawPoints.length - limit);
+  const rawCacheHits = Array.isArray(value.cacheHits) ? value.cacheHits : null;
+  const cacheTailOffset = rawCacheHits && rawCacheHits.length >= rawPoints.length
+    ? rawCacheHits.length - rawPoints.length
+    : 0;
   const points = [];
-  for (const item of value.points.slice(-64)) {
+  const cacheHits = [];
+  let hasCacheHits = false;
+  for (let i = sliceStart; i < rawPoints.length; i++) {
+    const item = rawPoints[i];
     if (!item || typeof item !== 'object') continue;
     const usedTokens = count(item.usedTokens);
     if (usedTokens === null) continue;
     const rawMax = item.maxTokens === null || item.maxTokens === undefined ? null : count(item.maxTokens);
     points.push({ usedTokens, maxTokens: rawMax > 0 ? rawMax : null });
+    const rawHit = rawCacheHits ? rawCacheHits[cacheTailOffset + i] : null;
+    const hit = typeof rawHit === 'number' && Number.isFinite(rawHit) && rawHit >= 0 && rawHit <= 1
+      ? Math.round(rawHit * 10000) / 10000
+      : null;
+    cacheHits.push(hit);
+    if (hit !== null) hasCacheHits = true;
   }
   if (!points.length) return null;
   const compactions = [];
   if (Array.isArray(value.compactions)) {
-    for (const item of value.compactions.slice(-32)) {
+    for (const item of value.compactions.slice(-compactionLimit)) {
       if (!item || typeof item !== 'object') continue;
-      const pointIndex = count(item.pointIndex);
-      if (pointIndex === null || pointIndex > points.length) continue;
+      const rawPointIndex = count(item.pointIndex);
+      if (rawPointIndex === null) continue;
+      const pointIndex = rawPointIndex - sliceStart;
+      if (pointIndex < 0 || pointIndex > points.length) continue;
       const beforeTokens = item.beforeTokens === null || item.beforeTokens === undefined ? null : count(item.beforeTokens);
       const afterTokens = item.afterTokens === null || item.afterTokens === undefined ? null : count(item.afterTokens);
       const rawMax = item.maxTokens === null || item.maxTokens === undefined ? null : count(item.maxTokens);
       compactions.push({ pointIndex, beforeTokens, afterTokens, maxTokens: rawMax > 0 ? rawMax : null });
     }
   }
+  const turnsByPoint = new Map();
+  if (Array.isArray(value.turns)) {
+    for (const item of value.turns) {
+      if (!item || typeof item !== 'object') continue;
+      const rawPointIndex = count(item.pointIndex);
+      const turn = count(item.turn);
+      if (rawPointIndex === null || turn === null || turn < 1) continue;
+      const pointIndex = rawPointIndex - sliceStart;
+      if (pointIndex < 0 || pointIndex >= points.length) continue;
+      turnsByPoint.set(pointIndex, turn);
+    }
+  }
+  const turns = [...turnsByPoint.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([pointIndex, turn]) => ({ pointIndex, turn }));
   const totalRequests = count(value.totalRequests);
   const totalCompactions = count(value.totalCompactions);
   return {
@@ -180,6 +291,8 @@ export function safeContextTrend(value) {
     totalRequests: totalRequests !== null && totalRequests >= points.length ? totalRequests : points.length,
     totalCompactions: totalCompactions !== null && totalCompactions >= compactions.length ? totalCompactions : compactions.length,
     points,
+    ...(hasCacheHits ? { cacheHits } : {}),
+    ...(turns.length ? { turns } : {}),
     compactions,
   };
 }

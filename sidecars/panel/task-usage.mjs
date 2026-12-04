@@ -87,6 +87,7 @@ export function taskRecords(raw,conversationId){
 function summarize(rows){
   const raw={trajectory:{generatorMetadata:rows.map(row=>({chatModel:{usage:{...Object.fromEntries(fields.map(key=>[key,row[key]])),messageId:row.id,apiProvider:row.apiProvider}}}))}};
   const metrics=trajectoryMetrics(raw),tokens={...metrics.tokens},cache={...metrics.cache};
+  delete cache.latestHitRate;
   // trajectoryMetrics retains known lower-bound components. At task scope an
   // arithmetic overflow must remain unavailable, not become a smaller total.
   tokens.inputTokens=add([tokens.uncachedTokens,tokens.cachedTokens,tokens.cacheWriteTokens]);

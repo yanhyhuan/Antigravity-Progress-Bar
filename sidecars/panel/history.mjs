@@ -13,7 +13,7 @@ const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SCOPE = /^[0-9a-f]{64}$/;
 const numeric = ['steps','rounds','requests','measuredRequests','missingTiming','tps','latestTps','peakTps','streamingSeconds','modelSeconds','toolSeconds','ttftSeconds','excludedTiming','rateWarnings'];
 const counts = ['input','output','responseOutput','thinkingOutput','cacheRead','cacheWrite'];
-const cache = ['inputTokens','cachedTokens','cacheWriteTokens','uncachedTokens','outputTokens','measuredRequests','missingRequests','totalTokens','hitRate'];
+const cache = ['inputTokens','cachedTokens','cacheWriteTokens','uncachedTokens','outputTokens','measuredRequests','missingRequests','totalTokens','hitRate','latestHitRate'];
 const tokens = ['inputTokens','cachedTokens','cacheWriteTokens','uncachedTokens','outputTokens','measuredRequests','inputRequests','outputRequests','missingInputRequests','missingOutputRequests','totalTokens'];
 const number = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
@@ -24,8 +24,9 @@ export function safeMetrics(value, conversationId) {
   const result = { conversationId, counts: {}, cache: {}, source: 'Antigravity request metadata' };
   for (const key of numeric) result[key] = number(value[key]) ? value[key] : null;
   for (const key of counts) result.counts[key] = tokenNumber(value.counts?.[key]) ? value.counts[key] : 0;
-  for (const key of cache) result.cache[key] = (key==='hitRate'?number:tokenNumber)(value.cache?.[key]) ? value.cache[key] : null;
+  for (const key of cache) result.cache[key] = (key==='hitRate'||key==='latestHitRate'?number:tokenNumber)(value.cache?.[key]) ? value.cache[key] : null;
   if (result.cache.hitRate > 1) result.cache.hitRate = null;
+  if (result.cache.latestHitRate > 1) result.cache.latestHitRate = null;
   for (const key of ['complete','latestShortSample']) result[key] = value[key] === true;
   result.cache.complete = value.cache?.complete === true;
   result.tokens = {};

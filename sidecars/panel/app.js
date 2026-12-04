@@ -60,10 +60,14 @@ const preferenceRequest=async(input)=>{
 };
 const connectPreferences=()=>language.connectPreferences({read:()=>preferenceRequest(),write:preferenceRequest,
   cache:value=>localSet('ag-pulse-language',value),changed:()=>{localize();render();updateCountdowns();}});
+const connectSpeedStyle=()=>language.connectSpeedStyle({initial:localGet('ag-pulse-speed-style'),cache:value=>localSet('ag-pulse-speed-style',value),write:preferenceRequest,
+  changed:()=>{applySpeedStyle();localize();render();}});
+const connectCacheRateMode=()=>language.connectCacheRateMode({initial:localGet('ag-pulse-cache-rate-mode'),cache:value=>localSet('ag-pulse-cache-rate-mode',value),write:preferenceRequest,
+  changed:()=>{render();}});
 let languagePicker=null;
 let preferences=connectPreferences();
-const speedStyle=language.connectSpeedStyle({initial:localGet('ag-pulse-speed-style'),cache:value=>localSet('ag-pulse-speed-style',value),write:preferenceRequest,
-  changed:()=>{applySpeedStyle();localize();render();}});
+let speedStyle=connectSpeedStyle();
+let cacheRateMode=connectCacheRateMode();
 function applySpeedStyle(){
   document.documentElement.dataset.speedStyle=speedStyle.style;
   $('speed-hero-icon')?.setAttribute('href',speedStyle.style==='cat'?'#gauge':'#pulse');
@@ -313,39 +317,123 @@ function renderPanelContextInspector(speed, comp, hasCapacity) {
     }
   }
 
-  // Trend SVG
+  // Trend SVG (bounded to recent 64 points for compact sidebar layout)
   const trend = speed?.contextTrend || null;
-  const points = Array.isArray(trend?.points) ? trend.points : [];
-  const compactions = Array.isArray(trend?.compactions) ? trend.compactions : [];
-  const metaEl = $('panel-ctx-trend-meta'), boxEl = $('panel-ctx-trend-box'), emptyEl = $('panel-ctx-trend-empty');
+  const allPoints = Array.isArray(trend?.points) ? trend.points : [];
+  const sliceStart = Math.max(0, allPoints.length - 64);
+  const points = sliceStart > 0 ? allPoints.slice(sliceStart) : allPoints;
+  const rawCompactions = Array.isArray(trend?.compactions) ? trend.compactions : [];
+  const compactions = sliceStart > 0
+    ? rawCompactions.filter(c => c && typeof c.pointIndex === 'number' && c.pointIndex >= sliceStart).map(c => ({ ...c, pointIndex: c.pointIndex - sliceStart }))
+    : rawCompactions;
+  const rawCacheHits = Array.isArray(trend?.cacheHits) ? trend.cacheHits : [];
+  const cacheHits = points.map((_, i) => {
+    const v = rawCacheHits[sliceStart + i];
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1 ? v : null;
+  });
+  const hasCacheHits = cacheHits.some(v => v !== null);
+  const turnMap = new Map();
+  for (const item of (Array.isArray(trend?.turns) ? trend.turns : [])) {
+    if (!item || typeof item !== 'object') continue;
+    const pi = item.pointIndex - sliceStart;
+    if (Number.isInteger(pi) && pi >= 0 && pi < points.length && Number.isInteger(item.turn) && item.turn >= 1) {
+      turnMap.set(pi, item.turn);
+    }
+  }
+  const turnEntries = [...turnMap.entries()].sort((a, b) => a[0] - b[0]);
+  const metaEl = $('panel-ctx-trend-meta'), boxEl = $('panel-ctx-trend-box'), emptyEl = $('panel-ctx-trend-empty'), legendEl = $('panel-ctx-trend-legend');
   const oldSvg = boxEl.querySelector('svg.ctx-trend-svg'); if (oldSvg) oldSvg.remove();
-  metaEl.textContent = points.length ? t('contextTrendReqCount', { n: trend.totalRequests || points.length }) : '';
+  metaEl.textContent = points.length
+    ? (turnEntries.length ? t('contextTrendReqTurns', { n: trend.totalRequests || points.length, turns: turnEntries.length }) : t('contextTrendReqCount', { n: trend.totalRequests || points.length }))
+    : '';
   if (!points.length) {
     emptyEl.hidden = false; emptyEl.textContent = t('contextTrendEmpty');
+    if (legendEl) { legendEl.hidden = true; legendEl.replaceChildren(); }
   } else {
     emptyEl.hidden = true;
+    if (legendEl) {
+      legendEl.hidden = !hasCacheHits && !compactions.length && !turnEntries.length;
+      if (!legendEl.hidden) {
+        legendEl.replaceChildren();
+        const addItem = (swatchCls, color, label) => {
+          const item = mk('span', 'ctx-legend-item');
+          const sw = mk('i', swatchCls);
+          if (color) sw.style.background = color;
+          item.append(sw, mk('span', '', label));
+          legendEl.append(item);
+        };
+        addItem('ctx-legend-dot', 'var(--pulse-accent)', t('contextTrendLegendContext'));
+        if (hasCacheHits) addItem('ctx-legend-dot', 'var(--ctx-trend-cache)', t('contextTrendLegendCache'));
+        if (turnEntries.length) addItem('ctx-legend-ring', '', t('contextTrendLegendTurn'));
+        if (compactions.length) addItem('ctx-legend-dash', '', t('contextTrendLegendCompact'));
+      }
+    }
     const NS = 'http://www.w3.org/2000/svg';
     const sv = (tag, attrs) => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v)); return n; };
     const W = 260, H = 76, padL = 4, padR = 4, padT = 6, padB = 6, plotW = W - padL - padR, plotH = H - padT - padB;
+    const yAt = r => Math.round((padT + plotH * (1 - Math.max(0, Math.min(1, r)))) * 10) / 10;
     const fallbackMax = context?.maxTokens || Math.max(...points.map(p => p.maxTokens || p.usedTokens), 1);
     const ratios = points.map(p => Math.min(1, p.usedTokens / (p.maxTokens || fallbackMax || 1)));
     const coords = ratios.map((r, i) => [
       Math.round((points.length === 1 ? padL + plotW / 2 : padL + (i / (points.length - 1)) * plotW) * 10) / 10,
-      Math.round((padT + plotH * (1 - r)) * 10) / 10,
+      yAt(r),
     ]);
     const svg = sv('svg', { class: 'ctx-trend-svg', viewBox: `0 0 ${W} ${H}` });
     svg.append(
       sv('line', { x1: padL, x2: W - padR, y1: padT + plotH * 0.1, y2: padT + plotH * 0.1, stroke: 'var(--pulse-danger)', 'stroke-width': 1, 'stroke-dasharray': '3 3', opacity: 0.45 }),
       sv('line', { x1: padL, x2: W - padR, y1: padT + plotH * 0.5, y2: padT + plotH * 0.5, stroke: 'var(--pulse-separator)', 'stroke-width': 1, 'stroke-dasharray': '3 3' }),
     );
+    let lastGuideX = -Infinity;
+    for (const [pi] of turnEntries) {
+      const cx = coords[pi][0];
+      if (cx - lastGuideX < 5) continue;
+      lastGuideX = cx;
+      svg.append(sv('line', {
+        x1: cx, x2: cx, y1: padT, y2: padT + plotH,
+        stroke: 'var(--pulse-foreground)', 'stroke-width': 0.7, 'stroke-dasharray': '1.5 2.5', opacity: 0.12,
+      }));
+    }
     if (coords.length === 1) {
-      svg.append(sv('circle', { cx: coords[0][0], cy: coords[0][1], r: 3, fill: 'var(--pulse-accent)' }));
+      if (!turnMap.has(0)) svg.append(sv('circle', { cx: coords[0][0], cy: coords[0][1], r: 3, fill: 'var(--pulse-accent)' }));
     } else {
       const lineD = 'M' + coords.map(c => c.join(' ')).join('L');
       svg.append(
         sv('path', { d: `${lineD}L${coords.at(-1)[0]} ${padT + plotH}L${coords[0][0]} ${padT + plotH}Z`, fill: 'color-mix(in srgb,var(--pulse-accent) 14%,transparent)' }),
         sv('path', { d: lineD, fill: 'none', stroke: 'var(--pulse-accent)', 'stroke-width': 1.6, 'stroke-linejoin': 'round' }),
       );
+    }
+    if (hasCacheHits) {
+      let seg = [];
+      let lastCachePt = null;
+      const flushSeg = () => {
+        if (seg.length === 1) {
+          svg.append(sv('circle', { cx: seg[0][0], cy: seg[0][1], r: 2, fill: 'var(--ctx-trend-cache)' }));
+        } else if (seg.length > 1) {
+          svg.append(sv('path', {
+            d: 'M' + seg.map(c => c.join(' ')).join('L'),
+            fill: 'none', stroke: 'var(--ctx-trend-cache)', 'stroke-width': 1.4, 'stroke-linejoin': 'round', 'stroke-linecap': 'butt', opacity: 0.92,
+          }));
+        }
+        seg = [];
+      };
+      for (let i = 0; i < cacheHits.length; i++) {
+        const r = cacheHits[i];
+        if (r !== null) { const pt = [coords[i][0], yAt(r)]; seg.push(pt); lastCachePt = pt; }
+        else flushSeg();
+      }
+      flushSeg();
+      if (lastCachePt && coords.length > 1) {
+        svg.append(sv('circle', { cx: lastCachePt[0], cy: lastCachePt[1], r: 2.2, fill: 'var(--ctx-trend-cache)' }));
+      }
+    }
+    const turnR = coords.length === 1 ? 3 : points.length > 45 ? 2.1 : 2.4;
+    const turnStrokeW = 1.45;
+    for (const [pi, tn] of turnEntries) {
+      const [cx, cy] = coords[pi];
+      svg.append(sv('circle', {
+        cx, cy, r: turnR, 'data-turn': tn,
+        fill: 'var(--pulse-card)', stroke: 'var(--pulse-accent)', 'stroke-width': turnStrokeW,
+      }));
     }
     for (const c of compactions) {
       const idx = Math.max(0, Math.min(coords.length - 1, c.pointIndex > 0 ? c.pointIndex - 1 : 0));
@@ -544,14 +632,30 @@ function render() {
   }
   renderPanelContextInspector(speed, snapshot.contextComposition || null, hasCapacity);
   if(hasCapacity){$('context-track').setAttribute('aria-valuenow',String(Math.min(100,context.usedFraction*100)));$('context-track').setAttribute('aria-valuemin','0');$('context-track').setAttribute('aria-valuemax','100');}else $('context-track').removeAttribute('aria-valuenow');
-  text('strip-cache',percent(cache?.hitRate));text('cache-rate',percent(cache?.hitRate));
+  const setTip=(el,tip)=>{if(!el)return;if(tip===null){if(el.hasAttribute('title'))el.removeAttribute('title');}else if(el.getAttribute('title')!==tip)el.setAttribute('title',tip);};
+  const latestHit=typeof speed?.cache?.latestHitRate==='number'&&Number.isFinite(speed.cache.latestHitRate)?speed.cache.latestHitRate:null;
+  const avgHit=typeof cache?.hitRate==='number'&&Number.isFinite(cache.hitRate)?cache.hitRate:null;
+  const canToggleRate=!taskUsage&&latestHit!==null&&avgHit!==null;
+  const showLatest=canToggleRate?cacheRateMode.mode==='latest':(!taskUsage&&latestHit!==null&&avgHit===null);
+  const stripHit=showLatest?latestHit:avgHit;
+  text('strip-cache',percent(stripHit));
+  const ratePill=$('cache-rate');
+  text('cache-rate',canToggleRate?t(showLatest?'cacheLatestPill':'cacheAvgPill',{rate:percent(stripHit)}):percent(stripHit));
+  if(ratePill){
+    ratePill.disabled=!canToggleRate;
+    if(canToggleRate)ratePill.setAttribute('aria-pressed',String(showLatest));
+    else ratePill.removeAttribute('aria-pressed');
+  }
+  const detailTip=canToggleRate?t(showLatest?'cacheRateLatestTip':'cacheRateAvgTip',{latest:percent(latestHit),avg:percent(avgHit)}):null;
+  setTip(ratePill,detailTip);
+  const chipTip=canToggleRate?t('cacheRateTip',{latest:percent(latestHit),avg:percent(avgHit)}):null;
+  if(!currentOnly)setTip(cacheTab,chipTip);
   const tokens=usage?.tokens || cache;
   // Coverage remains available in raw statistics and documented separately.
   const hasTotal=tokens?.measuredRequests&&Number.isSafeInteger(tokens.totalTokens)&&tokens.totalTokens>=0;
   text('strip-cache-total',hasTotal?`${compact(tokens.totalTokens)} tok`:'— tok');
   text('cache-coverage',hasTotal?(tokens.totalTokens>=1e9?compactDetail(tokens.totalTokens):count(tokens.totalTokens)):'—');
   text('cache-coverage-unit',hasTotal?tokUnit(tokens.totalTokens):'toks');
-  const setTip=(el,tip)=>{if(!el)return;if(tip===null){if(el.hasAttribute('title'))el.removeAttribute('title');}else if(el.getAttribute('title')!==tip)el.setAttribute('title',tip);};
   setTip($('cache-coverage')?.parentElement,hasTotal&&tokens.totalTokens>=1e9?`${count(tokens.totalTokens)} ${tokUnit(tokens.totalTokens)}`:null);
   const inputCoverage={uncachedTokens:'uncachedRequests',cachedTokens:'cachedRequests',cacheWriteTokens:'cacheWriteRequests'};
   for(const [field,id,labelKey]of[['cachedTokens','cache-read','cacheRead'],['uncachedTokens','cache-miss','cacheMiss'],['outputTokens','cache-output','cacheOutput']]) {
@@ -652,7 +756,7 @@ function refresh(force = false, { includeComposition = false } = {}) {
     if (!['live','stale','offline'].includes(value.connection)) throw new Error(t('invalidData'));
     snapshot = value;
     if(Object.hasOwn(value,'theme'))themeController.setHostTheme(value.theme);
-    if(value.preferences){preferences.sync(value.preferences);speedStyle.sync(value.preferences);}
+    if(value.preferences){preferences.sync(value.preferences);speedStyle.sync(value.preferences);cacheRateMode.sync(value.preferences);}
     serverOffset = Date.parse(value.serverTime) - Date.now();
     if (!Number.isFinite(serverOffset)) serverOffset = 0;
     render();
@@ -667,6 +771,7 @@ function refresh(force = false, { includeComposition = false } = {}) {
   })();
   return refreshRequest;
 }
+$('cache-rate')?.addEventListener('click', () => void cacheRateMode.choose(cacheRateMode.mode === 'latest' ? 'avg' : 'latest'));
 $('panel-context-inspect')?.addEventListener('click', () => {
   compositionExpanded = !compositionExpanded;
   render();
@@ -680,8 +785,8 @@ $('refresh-button').addEventListener('click', refreshManually);
 languagePicker=language.mountLanguagePicker({button:$('language-toggle'),parent:document.body,choose:value=>preferences.choose(value)});
 for(const button of document.querySelectorAll('[data-speed-style-choice]'))button.addEventListener('click',()=>void speedStyle.choose(button.dataset.speedStyleChoice));
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-window.addEventListener('pagehide',()=>{preferences.dispose();speedStyle.dispose();languagePicker.close(false);});
-window.addEventListener('pageshow',event=>{if(event.persisted)preferences=connectPreferences();});
+window.addEventListener('pagehide',()=>{preferences.dispose();speedStyle.dispose();cacheRateMode.dispose();languagePicker.close(false);});
+window.addEventListener('pageshow',event=>{if(event.persisted){preferences=connectPreferences();speedStyle=connectSpeedStyle();cacheRateMode=connectCacheRateMode();}});
 setInterval(updateCountdowns,1000);
 applySpeedStyle();
 localize();

@@ -55,6 +55,10 @@ Python 3.10+ 仅用于生命周期，无 pip 依赖；后台使用宿主 Node，
 
 2026-11-01 / **v0.8.17（Issue #27）**：Windows App 与 IDE 共用本机端口发现，排除 TUN 产生的伪监听行；备用查询兼容报告中的 `State: 0`，同时验证 PID、环回／通配地址、未连接远端及有效端口，拒绝 `Bound`、`Closed` 等状态。HTTP 日志与 renderer 端口只作为补查提示，不能代替进程归属证明；最新端口缺失时，不再被其他监听端口或复用的旧端口掩盖。正常路径保留 netstat，异常路径一次批量 PowerShell 查询，沿用超时、输出上限及客户端退避。本地合成回归与真实 Windows netstat／CIM 检查通过，已安装代码成功发现 App 接口并取得 `GetUserStatus` 响应；宿主停在登录引导页，未完成登录后控件验收。报告者的 TUN `State: 0` 原始环境仍需其复测。
 
+2026-12-04 / **v0.9.24（Issue #33 Token 缓存平均/最新切换、上下文趋势图叠加缓存曲线与提问节点、按需全量缩放平移及弹窗销毁释放）**：在 `metrics.mjs` 与 `history.mjs` 记录并校验 `cache.latestHitRate`（子代理聚合任务保持聚合口径不混用），通过 `PreferencesStore` 新增 `cacheRateMode`（`avg` / `latest`）实现内嵌状态条与侧边栏跨窗口持久化同步；在 `composition.mjs` 叠加单次 `cacheHits` 与双指针 `USER_INPUT` `turns` 映射（兼容 `#36` 失败请求过滤）；常规快照与 `history-v1` 严格保持 64 点 / 64 KiB 上限不变，`MetricsStore` 与 `DiskStatistics` 通过有界 LRU（最多 4 会话、单会话上限 2048 点）仅在弹窗触发 `includeComposition: true` 时按需返回 `fullContextTrend`，并在弹窗关闭时自动销毁 `<dialog>`、SVG、全局事件监听与全量趋势引用；弹窗趋势图默认聚焦最近 64 次并支持 `全览` / `最近 64`、滚轮锚点缩放、拖拽/触控板平移与独立明细行，同时保持与 3D 奶龙避让及双币看板联动。
+
+2026-12-04 / **v0.9.23（Issues #34 / #35 / #36 内嵌分段进度条、manifest 元数据与失败请求上下文回退修复）**：在 `compat/inline-widget.cjs` Shadow DOM 样式表补齐 `[hidden]{display:none!important}`，修复加载上下文构成后 `#context-fill` 占位把 `#context-segments` 挤出 `overflow: hidden` 轨道导致进度条仅剩空槽的问题（#34）；保留本仓 `plugin.json` 标准 `repository` 与 `homepage` 字段指向 `yanhyhuan/Antigravity-Progress-Bar` 并保持内部 `name: "antigravity-pulse"` 向后兼容（#35）；修复长会话因额度耗尽失败或换号重开后末尾无 `usage` 的失败尝试用偏高宿主预估值覆盖最近已完成 API 实报用量导致占比异常飙升的问题，统一前台 `metrics.mjs` 与后台 `disk-statistics.mjs` 口径，并在 `composition.mjs` 的 `contextTrendMetrics()` 中过滤非运行态失败预估尖峰（#36）。
+
 2026-12-02 / **v0.9.22**　活跃对话的前台统计取消 8 MiB 上限，非活跃缓存仍限制为 32 MiB。大轨迹请求的空闲超时为 60 秒，默认总时限为 120 秒。Windows 升级旧版用量索引时，在同一事务内重建派生表和索引，并记录时区与 `3-hours-v1` 版本。原始账本继续用于生成账号、日期和小时统计。
 
 2026-12-02 / **v0.9.21**　上下文卡和侧面板可按需查看 Token 构成与占用趋势。主输入框支持行内、底行两种位置，可单独隐藏速度和缓存。旧版极简设置会迁移为只显示上下文。奶龙沿用输入框边缘定位。独立 IDE 支持 2.9+ 的启动片段，Windows 快捷方式支持基路径与相对后缀的组合。
@@ -72,7 +76,7 @@ Python 3.10+ 仅用于生命周期，无 pip 依赖；后台使用宿主 Node，
 
 2026-11-17 / **v0.9.1**：项目维护与 App 更新源迁移至 `ATtacK030130/antigrative-dashboard`（保留原有 IDE 扩展标识 `you-should-know-me.antigrative-dashboard-ide` 与本地数据目录）。新增像素猫 / 简约速度卡样式切换、额度消耗速率状态与重置前余量线性预测、当前额度周期实测用量参考、Token 用量「本机全部 / 当前账号」范围切换、以及跟随宿主 Appearance 字体的 `--pulse-font` / `--pulse-font-mono` 同步。已在 Windows 11 本机 **Antigravity Desktop 2.32.2** 通过宿主资源/SDK 检查与插件挂载（`v0.9.1`），并完成 Node 482/483（1 skip）、IDE 67/67、Python 95/95（1 skip）及 Edge CDP 端到端浏览器测试。
 
-专用包为 `antigrative-dashboard-ide-0.9.22.vsix`，安装入口与桌面 App 独立。
+专用包为 `antigrative-dashboard-ide-0.9.24.vsix`，安装入口与桌面 App 独立。
 Windows 11 / IDE 2.5.5（VS Code base 1.107.0）已用真实对话验证速率、缓存、上下文、重启历史恢复和窄宽布局。IDE 2.6.0 的控件挂载和真实对话数据已由用户验收；Linux/macOS 的登录后 IDE 界面仍待实机验证。
 Linux/macOS 的 IDE 进程筛选、端口归属、安装打包和 Trusted Types 浏览器 fixture 纳入 CI；登录后的 IDE GUI 仍待实机验收。
 当前仅支持默认用户 profile；私有 Preact/DOM 或 RPC 变化可能需要适配，不能保证未来 IDE 版本无需维护。

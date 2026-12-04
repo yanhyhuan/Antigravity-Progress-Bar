@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.9.24 — 2026-12-04
+
+- Token usage card: click-to-toggle session average vs. latest request cache hit rate (#33):
+  - Record per-conversation `cache.latestHitRate` in `sidecars/panel/metrics.mjs` and validate/reconcile it alongside `cache.hitRate` in `sidecars/panel/history.mjs` (multi-subagent aggregated tasks keep the aggregate rate without mixing scopes).
+  - Persist `cacheRateMode` (`avg` / `latest`) through `PreferencesStore` (`compat/preferences.mjs`, `compat/ipc-host.cjs`, `compat/runtime-ui.mjs`, `compat/i18n.cjs`) so the inline status strip and sidebar panel stay synchronized across restarts.
+  - Turn the Token usage card hit-rate badge into a clickable pill (`Avg xx%` / `Latest xx%`, `均 xx%` / `最新 xx%`) synced with the bottom strip chip and bilingual dual-metric tooltips (`compat/inline-widget.cjs`, `sidecars/panel/app.js`, `sidecars/panel/index.html`, `sidecars/panel/styles.css`).
+- Context occupancy trend: overlay per-request cache hit curve, `USER_INPUT` turn nodes, and on-demand long-session zoom/pan (#33):
+  - Extend `contextTrendMetrics()` and `safeContextTrend()` (`sidecars/panel/composition.mjs`) with per-request `cacheHits` and two-pointer $O(S+P)$ `USER_INPUT` `turns` mapping while preserving `v0.9.23` failed-request filtering (`#36`).
+  - Keep routine snapshots and `history-v1` strictly bounded at 64 points / 64 KiB; cache full session trends (up to 2,048 points, bounded 4-session LRU) in `MetricsStore` (`sidecars/panel/store.mjs`, `sidecars/panel/disk-statistics.mjs`) and deliver `fullContextTrend` **only on demand** when the Context Inspector modal requests `includeComposition: true`.
+  - Overlay the cache hit curve, hollow blue user-turn nodes, vertical turn guides, legend, and an independent non-truncating readout bar in both the Context Inspector modal (`compat/context-ui.cjs`) and the compact sidebar mini-chart (`sidecars/panel/app.js`, capped at recent 64 points).
+  - Default long-session trend views to the latest 64 requests (`Last 64 / {total}`) with one-click `All` / `Last 64` switching, anchor-based wheel zoom, pointer-capture drag pan, horizontal trackpad pan, and double-click toggle.
+- Lazy-mounted Context Inspector modal with automatic destruction on close (#33):
+  - Refactor `compat/context-ui.cjs` to mount `<dialog>`, Shadow DOM, SVG plot, `MutationObserver`, and global `document` listeners only on `open()`, and tear them down completely (along with releasing renderer `fullContextTrend` references) on `close()` / `dispose()`.
+
+## 0.9.23 — 2026-12-04
+
+- Fix inline context card segmented progress bar disappearing after loading context composition (#34):
+  - Add `[hidden]{display:none!important}` to the inline widget Shadow DOM stylesheet (`compat/inline-widget.cjs`), matching `sidecars/panel/styles.css`, so a hidden `#context-fill` (`display: block; height: 100%`) no longer pushes `#context-segments` out of the `overflow: hidden` 4px `#context-track`.
+- Add optional manifest metadata and clarify global plugin `name` collision handling (#35):
+  - Populate standard `"repository"` and `"homepage"` fields in `plugin.json` pointing to `https://github.com/ATtacK030130/antigrative-dashboard` while keeping `"name": "antigravity-pulse"` for backward compatibility with existing installations, update locks, and local data paths, and document global `name` uniqueness in `README.md` / `README.zh-CN.md`.
+- Fix context occupancy spike and trend pollution after quota-exhausted / failed requests (#36):
+  - When a non-running conversation ends with a failed/aborted attempt carrying only a pre-request host estimate (no valid API `usage` or zero-input empty attempt), retain the most recent completed request's API-reported prompt tokens (`sidecars/panel/context.mjs`, `sidecars/panel/metrics.mjs`, `sidecars/panel/disk-statistics.mjs`); fall back to the host estimate only while the conversation is actively `RUNNING` or when no completed API usage exists yet.
+  - Filter historical and non-running trailing failed host-estimate attempts out of `contextTrendMetrics()` (`sidecars/panel/composition.mjs`) so quota-exhausted spikes no longer pollute the occupancy trend chart, peak occupancy KPI, or compaction deltas.
+
 ## 0.9.22 — 2026-12-02
 
 - Keep the 3D Nailoong companion attached in both bar positions, pause it while the usage dashboard or context inspector is open, and restore it when the composer returns. USD/CNY pricing, 24-hour charts and Windows completion alerts remain available.
